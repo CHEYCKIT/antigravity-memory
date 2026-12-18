@@ -6,7 +6,7 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 
-# Local generated configs (rendered by install.sh with your install path)
+# Local generated configs (rendered from *.example.json during setup)
 plugins/antigravity-memory/mcp_config.json
 plugins/antigravity-memory/hooks.json
 config/redaction.json

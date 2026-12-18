@@ -28,33 +28,29 @@ Most agent memory setups fail in one of two ways: either they dump huge static f
 
 ---
 
-## Quickstart (2-Minute Bolt-On)
+## Install With Your Agent
 
-### 1. Clone and Run the Installer
+No shell scripts to audit or manual config editing required—just point your Antigravity agent at this repo and tell it to add it to your setup:
 
-```bash
-git clone https://github.com/Lord-Bogdanoff/antigravity-memory.git ~/antigravity-memory
-cd ~/antigravity-memory
-./install.sh
-```
+> **Prompt:**
+> ```text
+> Add https://github.com/Lord-Bogdanoff/antigravity-memory to my Antigravity setup following its AGENT_INSTALL.md.
+> ```
 
-Want hands-free 3:00 AM consolidation and skill graduation too? Pass `--with-nightly` and your IANA timezone:
+Want hands-free 3:00 AM sleep-time consolidation and skill graduation too?
 
-```bash
-./install.sh --with-nightly --tz America/New_York
-```
+> **Prompt (with nightly consolidation):**
+> ```text
+> Add https://github.com/Lord-Bogdanoff/antigravity-memory to my Antigravity setup following its AGENT_INSTALL.md, and enable nightly consolidation for my timezone.
+> ```
 
-### 2. Restart Antigravity
+Your agent will follow **[AGENT_INSTALL.md](AGENT_INSTALL.md)** to clone the repo, create an isolated `.venv`, pre-cache the local offline embedding model, initialize starter `vault/` and `config/redaction.json` templates without overwriting anything, register the plugin in `~/.gemini/config/plugins.json`, and run `scripts/doctor.py` + `scripts/test_memory.py` to verify every check passes before asking you to restart Antigravity.
 
-Restart Google Antigravity so it loads the newly registered plugin from `~/.gemini/config/plugins.json`.
-
-### 3. Customize Your Vault (Optional)
+### Customize After Install (Optional)
 
 - Edit **`vault/USER.md`** to add your standing preferences and coding rules (injected cleanly at session start).
 - Edit **`vault/MEMORY.md`** to seed any evergreen architecture or environment facts.
 - Edit **`config/redaction.json`** to add your own sensitive path/keyword hints under `private_ops_path_hints` (anything matching is automatically isolated to `private_ops` and blocked from `global` manifests and read-only MCP clients).
-
-> **What `./install.sh` does (idempotently):** creates `.venv` (via `uv` or `python3 -m venv`), installs dependencies, pre-caches `minishlab/potion-retrieval-32M` locally for offline use, initializes starter `vault/` and `config/redaction.json` files without overwriting existing ones, renders `plugins/antigravity-memory/{mcp_config.json,hooks.json}` with your install path, registers the plugin directory in `~/.gemini/config/plugins.json`, and runs `scripts/doctor.py` to verify all checks pass.
 
 ---
 
@@ -196,7 +192,7 @@ Run manual consolidation dry-run or commit:
 
 ```text
 antigravity-memory/
-├── install.sh                               # Idempotent bolt-on installer
+├── AGENT_INSTALL.md                         # Deterministic agent-install runbook
 ├── antigravity_memory/
 │   ├── server.py                            # Stdio MCP server (14 full / 6 ro tools)
 │   ├── store.py                             # SQLite FTS5 + sqlite-vec RRF + vault_lock
@@ -204,8 +200,8 @@ antigravity-memory/
 │   └── skill_linter.py                      # Deterministic skill linter & graduation gate
 ├── plugins/antigravity-memory/
 │   ├── plugin.json                          # Antigravity plugin manifest
-│   ├── mcp_config.example.json              # Rendered by install.sh -> mcp_config.json
-│   ├── hooks.example.json                   # Rendered by install.sh -> hooks.json
+│   ├── mcp_config.example.json              # Rendered -> mcp_config.json during setup
+│   ├── hooks.example.json                   # Rendered -> hooks.json during setup
 │   ├── hooks/                               # SessionStart, PreInvocation, PostToolUse, Stop
 │   ├── rules/AGENTS.md                      # Standing memory & active-learning rules
 │   └── skills/memory-consolidate/SKILL.md   # Nightly consolidation & graduation runbook
