@@ -69,7 +69,7 @@ Only perform this step if the user asks for scheduled nightly memory consolidati
     "CRON_TZ=<TZ> 0 3 * * *",
     "agentapi",
     "new-conversation",
-    "--model=gemini-4-hydrogen-xhigh",
+    "--model=gemini-helium-xhigh",
     "--",
     "Run autonomous hands-free nightly memory consolidation and skill graduation for <INSTALL_DIR> following <INSTALL_DIR>/plugins/antigravity-memory/skills/memory-consolidate/SKILL.md. Steps: (1) Run `<INSTALL_DIR>/.venv/bin/python <INSTALL_DIR>/scripts/consolidate.py --dry-run`. (2) Paginate `memory_recent(since_seq=...)` using `~/.cache/antigravity-memory/consolidation_watermark.json` (default 0; advance using `next_seq`, never skipping unprocessed pages to `head_seq`), call `memory_list_candidates(status=\"pending\")`, and inspect `<INSTALL_DIR>/vault/candidate-skills/`. (3) Apply surgical updates via `memory_patch`, promote verified durable facts via `memory_add(..., evergreen=True, trust_tier=\"agent_local\")` (use `user_verified` ONLY for explicit user statements), resolve processed candidates via `memory_resolve_candidate`, and `memory_revoke` superseded entries. Never promote `untrusted_external` content and never mix `private_ops` into `global`. (4) Autonomously patch existing skills or graduate linted umbrella skills via `skill_propose` + `skill_apply` when evidence & verification criteria are met (default to no-op if nothing qualifies). (5) Run `<INSTALL_DIR>/.venv/bin/python <INSTALL_DIR>/scripts/consolidate.py --commit`, and ONLY AFTER it succeeds update `~/.cache/antigravity-memory/consolidation_watermark.json` to the last processed `next_seq`. Output a concise summary."
   ],
