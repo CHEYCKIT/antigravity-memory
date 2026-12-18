@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "antigravity-memory": {
+      "command": "{{INSTALL_DIR}}/.venv/bin/python",
+      "args": [
+        "{{INSTALL_DIR}}/antigravity_memory/server.py"
+      ],
+      "env": {
+        "ANTIGRAVITY_MEMORY_ROOT": "{{INSTALL_DIR}}",
+        "ANTIGRAVITY_MEMORY_ACCESS_MODE": "full"
+      }
+    }
+  }
+}

@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "antigravity-memory"
+version = "1.0.0"
+description = "Local-first hybrid Markdown + SQLite FTS5 + sqlite-vec memory, bounded transcript indexing, privacy scopes, and linted autonomous skill graduation for Google Antigravity."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+dependencies = [
+    "mcp>=1.2.0",
+    "sqlite-vec>=0.1.6",
+    "model2vec>=0.6.0",
+    "numpy>=1.26.0",
+    "PyYAML>=6.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["antigravity_memory*"]

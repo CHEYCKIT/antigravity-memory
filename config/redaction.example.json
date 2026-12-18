@@ -1,0 +1,30 @@
+{
+  "denied_path_substrings": [
+    "/.ssh/",
+    "/.aws/",
+    "/.gnupg/",
+    "/.netrc",
+    "/.codex/auth.json",
+    "/.hermes/.env",
+    "/.hermes/auth.json",
+    "/.hermes/credentials",
+    "id_ed25519",
+    "id_rsa"
+  ],
+  "denied_filenames": [
+    ".env",
+    ".env.local",
+    ".env.production",
+    "auth.json",
+    "credentials.json",
+    "secrets.json",
+    "secrets.yaml"
+  ],
+  "private_ops_path_hints": [
+    "private-ops",
+    "internal-infra",
+    "tax-returns",
+    "wallet-recovery",
+    "wire-transfer"
+  ]
+}

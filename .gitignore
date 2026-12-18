@@ -1,0 +1,25 @@
+# Python & virtual environments
+.venv/
+.uv-cache/
+.uv-python/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Local generated configs (rendered by install.sh with your install path)
+plugins/antigravity-memory/mcp_config.json
+plugins/antigravity-memory/hooks.json
+config/redaction.json
+
+# Personal local vault data (keep your own private Git fork or commit locally if desired)
+vault/USER.md
+vault/MEMORY.md
+vault/tombstones.jsonl
+vault/candidates/
+vault/episodic/
+vault/candidate-skills/*.json
+vault/candidate-skills/.*.lock
+
+# OS & editors
+.DS_Store
+*.swp

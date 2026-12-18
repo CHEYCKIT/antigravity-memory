@@ -1,0 +1,307 @@
+"""Comprehensive regression suite for Antigravity Memory (isolated temp dir)."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from antigravity_memory.redactor import (
+    check_codex_egress,
+    infer_scope,
+    load_redaction_config,
+    scan_threat_content,
+)
+from antigravity_memory.skill_linter import apply_skill_candidate, propose_skill
+from antigravity_memory.store import MemoryStore
+from scripts.consolidate import _isolated_git_commit
+from scripts.index_transcript import _summarize_tool_step, index_one
+
+
+def _make_isolated_root(tmp: Path) -> tuple[Path, Path]:
+    root = tmp / "antigravity-memory"
+    cache = tmp / "cache"
+    (root / "vault").mkdir(parents=True)
+    (root / "config").mkdir(parents=True)
+    (root / "plugins" / "antigravity-memory" / "skills").mkdir(parents=True)
+    (root / "config" / "redaction.json").write_text(
+        (ROOT / "config" / "redaction.example.json").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    return root, cache
+
+
+def test_privacy_manifest_classifier_precision_and_egress() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root, _ = _make_isolated_root(Path(td))
+        (root / "vault" / "USER.md").write_text(
+            '<!-- ab:meta {"id":"u1","title":"Standing Rule","scope":"global","trust_tier":"user_verified","evergreen":true} -->\n'
+            "## Standing Rule\n\nAlways verify live.\n",
+            encoding="utf-8",
+        )
+        blocks = [
+            '<!-- ab:meta {"id":"m_priv","title":"Private Ops Notes","scope":"private_ops","trust_tier":"user_verified","evergreen":true} -->\n'
+            "## Private Ops Notes\n\nInternal infrastructure layout.\n",
+        ]
+        for i in range(1, 11):
+            blocks.append(
+                f'<!-- ab:meta {{"id":"m_g{i}","title":"Global Topic {i}","scope":"global","trust_tier":"agent_local","evergreen":true}} -->\n'
+                f"## Global Topic {i}\n\nDetails for global topic {i}.\n"
+            )
+        (root / "vault" / "MEMORY.md").write_text("# Evergreen\n\n" + "\n".join(blocks), encoding="utf-8")
+
+        env = dict(os.environ, ANTIGRAVITY_MEMORY_ROOT=str(root))
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "plugins" / "antigravity-memory" / "hooks" / "session_start.py")],
+            input=json.dumps({"cwd": "/tmp/non-private-project"}),
+            text=True,
+            capture_output=True,
+            env=env,
+            check=True,
+        )
+        manifest = json.loads(proc.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
+        assert "Private Ops Notes" not in manifest, "private_ops leaked into global SessionStart!"
+        assert "Global Topic 10" in manifest, "Newest evergreen entry was dropped!"
+
+        cfg = load_redaction_config(root)
+        # Word-boundary precision: /projects/wireframes must NOT be misclassified as private_ops
+        assert infer_scope("design review", "/projects/wireframes", cfg) == "global"
+        assert infer_scope("notes", "/projects/private-ops/runbook", cfg) == "private_ops"
+        # Standard ZWJ emoji must NOT be flagged as invisible Unicode obfuscation
+        assert scan_threat_content("Engineer \U0001f469\u200d\U0001f4bb approved") == []
+        # Bidi override MUST still be flagged
+        assert scan_threat_content("hidden \u202e override") != []
+        # Egress guard blocks API key and allows clean prompts
+        assert check_codex_egress("Here is sk-proj-1234567890abcdefghij123456", "/tmp", cfg)
+        assert check_codex_egress("Clean prompt for wireframes", "/projects/wireframes", cfg) == []
+
+
+def test_concurrency_metadata_sync_candidates_and_rebuild() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root, cache = _make_isolated_root(Path(td))
+        store = MemoryStore(root_dir=root, cache_dir=cache)
+
+        e1 = store.add_memory("Entry One", "Value alpha original", scope="global", evergreen=True)
+        e2 = store.add_memory("Entry Two", "Value beta original", scope="global", evergreen=True)
+        errors: list[Exception] = []
+
+        def _do_patch(doc_id: str, old: str, new: str) -> None:
+            try:
+                store.patch_memory(doc_id, old, new)
+            except Exception as exc:
+                errors.append(exc)
+
+        t1 = threading.Thread(target=_do_patch, args=(e1["id"], "alpha original", "alpha updated"))
+        t2 = threading.Thread(target=_do_patch, args=(e2["id"], "beta original", "beta updated"))
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+        assert not errors, f"Concurrent patch errors: {errors}"
+        store.sync_vault(full_rebuild=False)
+        d1 = store.get_document(e1["id"])
+        d2 = store.get_document(e2["id"])
+        assert d1 and "alpha updated" in d1["body"]
+        assert d2 and "beta updated" in d2["body"]
+
+        # Whitespace-normalized patch + empty-body rejection
+        e3 = store.add_memory("Space Entry", "red   apple   pie", scope="global", evergreen=True)
+        store.patch_memory(e3["id"], "red apple", "green pear")
+        d3 = store.get_document(e3["id"])
+        assert d3 and "green pear" in d3["body"]
+        try:
+            store.patch_memory(e3["id"], "## Space Entry\n\ngreen pear   pie", "")
+            raise AssertionError("Should reject empty resulting body")
+        except ValueError:
+            pass
+
+        # Metadata-only edit (scope global -> private_ops) must propagate in sync_vault
+        mem_md = root / "vault" / "MEMORY.md"
+        mem_md.write_text(
+            mem_md.read_text(encoding="utf-8").replace(
+                f'"id":"{e1["id"]}","title":"Entry One","source":"agent_brain","trust_tier":"agent_local","scope":"global"',
+                f'"id":"{e1["id"]}","title":"Entry One","source":"agent_brain","trust_tier":"agent_local","scope":"private_ops"',
+            ),
+            encoding="utf-8",
+        )
+        store.sync_vault(full_rebuild=False)
+        assert store.get_document(e1["id"])["scope"] == "private_ops"
+
+        # Markdown files in vault/candidates/ and vault/candidate-skills/ must be excluded from sync_vault
+        (root / "vault" / "candidates").mkdir(parents=True, exist_ok=True)
+        (root / "vault" / "candidates" / "draft.md").write_text("## Secret Draft\n\nUNINDEXED_DRAFT_TOKEN_999\n", encoding="utf-8")
+        (root / "vault" / "candidate-skills").mkdir(parents=True, exist_ok=True)
+        (root / "vault" / "candidate-skills" / "draft_skill.md").write_text("## Skill Draft\n\nUNINDEXED_SKILL_TOKEN_888\n", encoding="utf-8")
+        store.sync_vault(full_rebuild=False)
+        assert store.search("UNINDEXED_DRAFT_TOKEN_999", mode="all") == []
+        assert store.search("UNINDEXED_SKILL_TOKEN_888", mode="all") == []
+
+        # Candidate lifecycle: propose -> list -> resolve
+        cand = store.propose_memory("Cand Title", "Verified claim X", "pytest exit=0", scope="global")
+        pending = store.list_candidates(status="pending")
+        assert any(c["id"] == cand["candidate_id"] for c in pending["candidates"])
+        store.resolve_candidate(cand["candidate_id"], "promoted", result_doc_id=e2["id"])
+        pending_after = store.list_candidates(status="pending")
+        assert not any(c["id"] == cand["candidate_id"] for c in pending_after["candidates"])
+
+        # full_rebuild preserves antigravity rows & cursors
+        store.upsert_document(
+            doc_id="agy:deadbeef1234:0-5",
+            path="/tmp/t.jsonl",
+            title="Old Session",
+            body="Historical antigravity conversation content",
+            source="antigravity",
+            trust_tier="agent_local",
+            scope="global",
+            compute_vec=False,
+        )
+        store.set_cursor("deadbeef1234", "/tmp/t.jsonl", 5, byte_offset=123, cwd="/tmp/proj")
+        store.sync_vault(full_rebuild=True)
+        assert store.get_document("agy:deadbeef1234:0-5") is not None
+        assert store.get_cursor_state("deadbeef1234") == (5, 123, "/tmp/t.jsonl", "/tmp/proj")
+
+
+def test_retrieval_chunking_file_switch_and_tool_markers() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root, cache = _make_isolated_root(Path(td))
+        store = MemoryStore(root_dir=root, cache_dir=cache)
+
+        try:
+            store.search("hello", mode="typo_mode")
+            raise AssertionError("Should reject invalid search mode")
+        except ValueError:
+            pass
+
+        u_res = store.add_memory("Unicode Doc", "\U0001f680" * 400, scope="global", evergreen=False)
+        u_page = store.get_document(u_res["id"], offset=0, max_bytes=600)
+        assert u_page is not None and len(u_page["body"].encode("utf-8")) <= 600
+        rec = store.recent_documents(since_seq=0, limit=5)
+        assert rec["count"] >= 1 and rec["next_seq"] > 0 and rec["head_seq"] >= rec["next_seq"]
+
+        assert _summarize_tool_step({"type": "TOOL", "tool_name": "run_command", "status": "pending", "output": "test"}) is None
+        assert _summarize_tool_step({"type": "TOOL", "tool_name": "run_command", "status": "completed", "output": "Command exited with code 0"}) == "[tool:run_command exit=0]"
+
+        compact_tp = Path(td) / "transcript.jsonl"
+        full_tp = Path(td) / "transcript_full.jsonl"
+        compact_tp.write_text(
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-17T10:00:00Z", "content": "Start compact step 0 " + "x" * 200}) + "\n",
+            encoding="utf-8",
+        )
+        r1 = index_one("switchconv1234", compact_tp, "/tmp/my-alpha-repo", store)
+        assert r1["indexed"] == 1 and r1["scope"] == "project:my-alpha-repo"
+
+        full_lines = [
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-17T10:00:00Z", "content": "Start full step 0"}),
+            json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-17T10:01:00Z", "content": "CRITICAL_STEP_ONE_NEEDLE"}),
+            json.dumps({"step_index": 2, "type": "USER_INPUT", "created_at": "2026-12-17T10:02:00Z", "content": ("long body " * 500) + " SINGLE_TURN_TAIL_MARKER"}),
+        ]
+        full_tp.write_text("\n".join(full_lines) + "\n", encoding="utf-8")
+        r2 = index_one("switchconv1234", full_tp, "", store)
+        assert r2["indexed"] >= 2 and r2["scope"] == "project:my-alpha-repo"
+        s1 = store.session_search("CRITICAL_STEP_ONE_NEEDLE", include_hermes=False)
+        assert s1 and "CRITICAL_STEP_ONE_NEEDLE" in store.get_document(s1[0]["id"])["body"]
+        s2 = store.session_search("SINGLE_TURN_TAIL_MARKER", include_hermes=False)
+        assert s2 and "SINGLE_TURN_TAIL_MARKER" in store.get_document(s2[0]["id"])["body"]
+
+
+def test_skill_state_machine_isolated_git_and_hooks() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root, cache = _make_isolated_root(Path(td))
+        good_skill = (
+            "---\nname: demo-workflow\n"
+            "description: Use when running deterministic demo verification checks across local Python repositories.\n---\n"
+            "# Demo Workflow\n\n1. Run pytest.\n2. Verify exit code 0.\n"
+        )
+        propose_skill(
+            root_dir=root,
+            action="create",
+            name="demo-workflow",
+            evidence="Session A verified pytest loop",
+            verification="pytest exited 0",
+            negative_trigger="Do not use for non-Python repos",
+            content=good_skill,
+        )
+        try:
+            apply_skill_candidate(root_dir=root, name="demo-workflow", force=False)
+            raise AssertionError("Should require >=2 independent evidence lineages!")
+        except ValueError:
+            pass
+
+        st2 = propose_skill(
+            root_dir=root,
+            action="create",
+            name="demo-workflow",
+            evidence="Session B independently verified pytest loop",
+            verification="pytest exited 0",
+            negative_trigger="Do not use for non-Python repos",
+            content=good_skill,
+        )
+        assert st2["evidence_count"] == 2
+        grad = apply_skill_candidate(root_dir=root, name="demo-workflow", force=False)
+        assert grad["graduated"] is True
+
+        try:
+            apply_skill_candidate(root_dir=root, name="demo-workflow", force=True)
+            raise AssertionError("Should refuse reapplying already-graduated candidate!")
+        except ValueError:
+            pass
+
+        subprocess.run(["git", "init", str(root)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(root), "config", "user.email", "test@local"], check=True)
+        subprocess.run(["git", "-C", str(root), "config", "user.name", "Test"], check=True)
+        (root / "README.md").write_text("init\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(root), "add", "README.md"], check=True)
+        subprocess.run(["git", "-C", str(root), "commit", "-m", "init"], check=True, capture_output=True)
+
+        (root / "unrelated.txt").write_text("user staged work\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(root), "add", "unrelated.txt"], check=True)
+        (root / "vault" / "MEMORY.md").write_text("# Memory\n", encoding="utf-8")
+        git_res = _isolated_git_commit(root, ["vault", "plugins/antigravity-memory/skills"], "consolidate")
+        assert git_res["committed"] is True
+        assert "unrelated.txt" not in git_res["files"], "Isolated commit leaked pre-staged unrelated.txt!"
+        assert any(f.startswith("vault/") for f in git_res["files"])
+
+        hook_py = ROOT / "plugins" / "antigravity-memory" / "hooks" / "pre_invocation.py"
+        r_short = subprocess.run([sys.executable, str(hook_py)], input=json.dumps({"invocationNum": 0, "lastUserInput": "Last time?"}), text=True, capture_output=True, check=True)
+        assert "Memory Cue" in r_short.stdout
+        r_missing = subprocess.run([sys.executable, str(hook_py)], input=json.dumps({"lastUserInput": "Last time?"}), text=True, capture_output=True, check=True)
+        assert r_missing.stdout.strip() == "{}"
+
+        usage_py = ROOT / "plugins" / "antigravity-memory" / "hooks" / "post_tool_skill_usage.py"
+        env = dict(os.environ, ANTIGRAVITY_MEMORY_CACHE_DIR=str(cache))
+        live_skill = root / "plugins" / "antigravity-memory" / "skills" / "demo-workflow" / "SKILL.md"
+        payload = json.dumps({"toolCall": {"args": {"Path": str(live_skill)}}})
+        procs = [
+            subprocess.Popen([sys.executable, str(usage_py)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
+            for _ in range(5)
+        ]
+        for p in procs:
+            p.communicate(payload)
+            assert p.returncode == 0
+        usage_data = json.loads((cache / "skill_usage.json").read_text(encoding="utf-8"))
+        assert usage_data["demo-workflow"]["views"] == 5, f"Lost concurrent updates: {usage_data}"
+
+
+def main() -> None:
+    tests = [
+        test_privacy_manifest_classifier_precision_and_egress,
+        test_concurrency_metadata_sync_candidates_and_rebuild,
+        test_retrieval_chunking_file_switch_and_tool_markers,
+        test_skill_state_machine_isolated_git_and_hooks,
+    ]
+    for fn in tests:
+        fn()
+        print(f"PASS: {fn.__name__}")
+    print(f"ALL {len(tests)} REGRESSION SUITES PASSED")
+
+
+if __name__ == "__main__":
+    main()

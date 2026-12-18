@@ -1,0 +1,37 @@
+{
+  "antigravity-memory": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "{{INSTALL_DIR}}/.venv/bin/python ./hooks/session_start.py",
+        "timeout": 10
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "{{INSTALL_DIR}}/.venv/bin/python ./hooks/pre_invocation.py",
+        "timeout": 5
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "read_file|view_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "{{INSTALL_DIR}}/.venv/bin/python ./hooks/post_tool_skill_usage.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "{{INSTALL_DIR}}/.venv/bin/python ./hooks/stop_hook.py",
+        "timeout": 10
+      }
+    ]
+  }
+}
