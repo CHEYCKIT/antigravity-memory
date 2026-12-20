@@ -12,13 +12,15 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+CODE_ROOT = Path(__file__).resolve().parents[1]
 ROOT = Path(
     os.environ.get("ANTIGRAVITY_MEMORY_ROOT")
     or os.environ.get("AGENT_BRAIN_ROOT")
-    or Path(__file__).resolve().parents[1]
+    or CODE_ROOT
 )
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+for _p in (str(CODE_ROOT), str(ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from antigravity_memory.redactor import infer_scope, is_denied_path, load_redaction_config, scrub_text
 from antigravity_memory.store import MemoryStore, _atomic_write_text
@@ -241,10 +243,165 @@ def _ingest_completed_codex_jobs(
     }
 
 
+def _summarize_skill_usage(cache_dir: Path) -> dict:
+    usage_path = cache_dir / "skill_usage.json"
+    if not usage_path.exists():
+        return {"tracked_skills": 0, "top_skills": []}
+    try:
+        data = json.loads(usage_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return {"tracked_skills": 0, "top_skills": []}
+        ranked = sorted(
+            (
+                {
+                    "name": k,
+                    "views": int((v or {}).get("views", 0)),
+                    "last_viewed_at": (v or {}).get("last_viewed_at"),
+                }
+                for k, v in data.items()
+                if isinstance(v, dict)
+            ),
+            key=lambda item: item["views"],
+            reverse=True,
+        )
+        return {"tracked_skills": len(ranked), "top_skills": ranked[:10]}
+    except Exception:
+        return {"tracked_skills": 0, "top_skills": []}
+
+
+def _vault_hygiene_summary(root_dir: Path, store: MemoryStore) -> dict:
+    with store._db_lock:
+        conn = store._connect()
+        try:
+            ev_rows = conn.execute(
+                "SELECT scope, COUNT(*) AS cnt FROM documents WHERE evergreen = 1 GROUP BY scope"
+            ).fetchall()
+            evergreen_by_scope = {str(r["scope"]): int(r["cnt"]) for r in ev_rows}
+            oversized = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM documents WHERE source = 'antigravity' AND length(body) > 5000"
+                ).fetchone()[0]
+            )
+            generic_spam = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM documents WHERE source = 'antigravity' AND body LIKE '%[tool:GENERIC%'"
+                ).fetchone()[0]
+            )
+            ag_rows = conn.execute("SELECT id, scope FROM documents WHERE source = 'antigravity'").fetchall()
+        finally:
+            conn.close()
+
+    conv_scopes: dict[str, set[str]] = {}
+    for r in ag_rows:
+        parts = str(r["id"]).split(":")
+        if len(parts) >= 2:
+            conv_scopes.setdefault(parts[1], set()).add(str(r["scope"]))
+    mixed_convs = sum(1 for sc in conv_scopes.values() if "private_ops" in sc and "global" in sc)
+
+    manifest_bytes = 0
+    try:
+        ss_path = root_dir / "plugins" / "antigravity-memory" / "hooks" / "session_start.py"
+        if ss_path.exists():
+            proc = subprocess.run(
+                [sys.executable, str(ss_path)],
+                input="{}",
+                text=True,
+                capture_output=True,
+                env=dict(os.environ, ANTIGRAVITY_MEMORY_ROOT=str(root_dir)),
+                timeout=5,
+            )
+            if proc.returncode == 0:
+                msg = json.loads(proc.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
+                manifest_bytes = len(msg.encode("utf-8"))
+    except Exception:
+        pass
+
+    return {
+        "evergreen_by_scope": evergreen_by_scope,
+        "session_start_manifest_bytes": manifest_bytes,
+        "session_start_budget_bytes": 2600,
+        "oversized_antigravity_chunks": oversized,
+        "generic_tool_spam_chunks": generic_spam,
+        "mixed_scope_conversations": mixed_convs,
+    }
+
+
+def _rechunk_oversized_transcripts(store: MemoryStore) -> dict[str, int]:
+    """Re-index antigravity conversations that have legacy >5KB chunks or [tool:GENERIC spam."""
+    with store._db_lock:
+        conn = store._connect()
+        try:
+            bad_rows = conn.execute(
+                """
+                SELECT DISTINCT substr(id, 5, 12) AS pref, path
+                FROM documents
+                WHERE source = 'antigravity'
+                  AND (length(body) > 5000 OR body LIKE '%[tool:GENERIC%')
+                """
+            ).fetchall()
+            cursor_rows = conn.execute(
+                "SELECT conversation_id, transcript_path, cwd, scope FROM transcript_cursors"
+            ).fetchall()
+        finally:
+            conn.close()
+
+    cursor_by_pref = {str(r["conversation_id"])[:12]: r for r in cursor_rows}
+    targets: dict[str, tuple[str, Path, str, str]] = {}
+    for r in bad_rows:
+        pref = str(r["pref"])
+        cr = cursor_by_pref.get(pref)
+        if cr:
+            cid = str(cr["conversation_id"])
+            tpath = Path(str(cr["transcript_path"] or r["path"]))
+            cwd = str(cr["cwd"] or "")
+            scope = str(cr["scope"] or "")
+        else:
+            cid = pref
+            tpath = Path(str(r["path"]))
+            cwd = ""
+            scope = ""
+        if tpath.exists():
+            targets[pref] = (cid, tpath, cwd, scope)
+
+    convs_rechunked = 0
+    chunks_indexed = 0
+    skipped_missing = len({str(r["pref"]) for r in bad_rows}) - len(targets)
+
+    for pref, (cid, tpath, cwd, scope) in sorted(targets.items()):
+        with store._db_lock:
+            conn = store._connect()
+            try:
+                old_rows = conn.execute(
+                    "SELECT id, scope FROM documents WHERE id LIKE ?",
+                    (f"agy:{pref}:%",),
+                ).fetchall()
+                was_private = (scope == "private_ops") or any(orow["scope"] == "private_ops" for orow in old_rows)
+                for orow in old_rows:
+                    store._delete_doc_rows(conn, str(orow["id"]))
+                conn.execute(
+                    "UPDATE transcript_cursors SET last_step_index = -1, byte_offset = 0, scope = ? WHERE conversation_id = ?",
+                    ("private_ops" if was_private else scope, cid),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        res = index_one(cid, tpath, cwd, store)
+        convs_rechunked += 1
+        chunks_indexed += int(res.get("indexed", 0))
+
+    return {
+        "conversations_targeted": len(targets),
+        "conversations_rechunked": convs_rechunked,
+        "chunks_indexed": chunks_indexed,
+        "skipped_missing_transcript": skipped_missing,
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Consolidate Antigravity Memory vault, re-sync index, and commit Git.")
     parser.add_argument("--dry-run", action="store_true", help="Inspect without modifying vault or committing.")
     parser.add_argument("--rebuild", action="store_true", help="Full rebuild of index.db from vault + recent transcripts.")
+    parser.add_argument("--rechunk-oversized", action="store_true", help="Re-chunk legacy >5KB or [tool:GENERIC] antigravity conversations.")
     parser.add_argument("--days", type=int, default=14, help="Max age (days) for Antigravity transcript catch-up indexing.")
     parser.add_argument("--commit", action="store_true", help="Commit vault/skill changes to local Git repo.")
     args = parser.parse_args()
@@ -275,6 +432,8 @@ def main() -> None:
                     "transcript_dirs_skipped_sandbox": skipped_dirs,
                     "degraded_sandbox_transcripts": skipped_dirs > 0,
                     "codex_jobs": codex_stats,
+                    "skill_usage": _summarize_skill_usage(cache_dir),
+                    "vault_hygiene": _vault_hygiene_summary(ROOT, store),
                     "status": store.status(),
                 },
                 indent=2,
@@ -296,11 +455,17 @@ def main() -> None:
 
     sync_stats = store.sync_vault(full_rebuild=args.rebuild)
 
+    rechunk_stats = None
+    if args.rechunk_oversized:
+        rechunk_stats = _rechunk_oversized_transcripts(store)
+
     # Catch up / re-index recent Antigravity transcripts (preserving stored cwd & serialized by indexer.lock)
     transcripts_indexed = 0
     for conv_id, tp in recent_transcripts:
         res = index_one(conv_id, tp, "", store)
         transcripts_indexed += int(res.get("indexed", 0))
+
+    scope_repair = store.repair_mixed_conversation_scopes()
 
     git_res = None
     if args.commit and (ROOT / ".git").exists():
@@ -321,6 +486,10 @@ def main() -> None:
                 "degraded_sandbox_transcripts": skipped_dirs > 0,
                 "codex_jobs": codex_stats,
                 "sync_stats": sync_stats,
+                "rechunk_stats": rechunk_stats,
+                "scope_repair": scope_repair,
+                "skill_usage": _summarize_skill_usage(cache_dir),
+                "vault_hygiene": _vault_hygiene_summary(ROOT, store),
                 "git": git_res,
                 "status": store.status(),
             },

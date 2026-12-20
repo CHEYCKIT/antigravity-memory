@@ -34,7 +34,8 @@ from .redactor import (
 
 EMBED_MODEL_ID = "minishlab/potion-retrieval-32M"
 EMBED_DIM = 512
-RRF_K = 60
+RRF_K = 20
+VEC_MAX_L2 = 1.22
 HALF_LIFE_DAYS = 45.0
 MIN_DECAY = 0.35
 HERMES_DB_PATH = Path(os.environ.get("HERMES_DB_PATH") or Path.home() / ".hermes" / "state.db")
@@ -78,7 +79,19 @@ def _truncate_utf8(text: str, max_bytes: int) -> str:
     return raw[:max_bytes].decode("utf-8", errors="ignore")
 _CRON_TITLE_MARKERS = (
     "run nightly sleep-time memory consolidation",
+    "run autonomous hands-free nightly memory consolidation",
+    "nightly memory consolidation",
     "memory-consolidate",
+)
+
+_FTS_STOPWORDS = frozenset(
+    {
+        "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does",
+        "for", "from", "has", "have", "how", "i", "in", "is", "it", "me", "my",
+        "of", "on", "or", "our", "should", "that", "the", "their", "this", "to",
+        "was", "we", "were", "what", "when", "where", "which", "who", "why",
+        "will", "with", "you", "your",
+    }
 )
 
 _AB_META_RE = re.compile(r"^<!--\s*ab:meta\s+(\{.*?\})\s*-->\s*$", re.MULTILINE)
@@ -102,7 +115,10 @@ def _is_cron_or_consolidation(title: str, body: str) -> bool:
     if any(m in low_t for m in _CRON_TITLE_MARKERS):
         return True
     low_b = (body or "")[:300].lower()
-    return "nightly sleep-time memory consolidation" in low_b
+    return (
+        "nightly sleep-time memory consolidation" in low_b
+        or "nightly memory consolidation" in low_b
+    )
 
 
 def _is_search_echo(body: str) -> bool:
@@ -132,12 +148,17 @@ def _safe_fts_query(query: str, use_or: bool = False) -> str:
         return ""
     # Deduplicate while preserving order
     seen: set[str] = set()
-    uniq: list[str] = []
+    uniq_all: list[str] = []
+    uniq_filtered: list[str] = []
     for tok in tokens:
         low = tok.lower()
         if low not in seen:
             seen.add(low)
-            uniq.append(f'"{tok}"')
+            quoted = f'"{tok}"'
+            uniq_all.append(quoted)
+            if low not in _FTS_STOPWORDS:
+                uniq_filtered.append(quoted)
+    uniq = uniq_filtered if uniq_filtered else uniq_all
     joiner = " OR " if use_or else " "
     return joiner.join(uniq[:16])
 
@@ -291,6 +312,7 @@ class MemoryStore:
                         last_step_index INTEGER NOT NULL DEFAULT -1,
                         byte_offset INTEGER NOT NULL DEFAULT 0,
                         cwd TEXT NOT NULL DEFAULT '',
+                        scope TEXT NOT NULL DEFAULT '',
                         updated_at TEXT NOT NULL
                     );
                     """
@@ -300,6 +322,7 @@ class MemoryStore:
                 for col_name, col_def in (
                     ("byte_offset", "INTEGER NOT NULL DEFAULT 0"),
                     ("cwd", "TEXT NOT NULL DEFAULT ''"),
+                    ("scope", "TEXT NOT NULL DEFAULT ''"),
                 ):
                     if col_name not in cols:
                         try:
@@ -1248,6 +1271,66 @@ class MemoryStore:
                 break
         return results
 
+    def _record_query_telemetry(
+        self,
+        tool: str,
+        mode: str,
+        scope: str | None,
+        hits: list[dict[str, Any]],
+        ms: float,
+    ) -> None:
+        """Append privacy-safe query metrics (never stores query text) to query_telemetry.jsonl."""
+        try:
+            log_path = self.cache_dir / "query_telemetry.jsonl"
+            if log_path.exists() and log_path.stat().st_size > 1_048_576:
+                backup = log_path.with_suffix(".jsonl.1")
+                if backup.exists():
+                    backup.unlink()
+                log_path.rename(backup)
+            rec = {
+                "ts": _utc_now_iso(),
+                "tool": tool,
+                "mode": mode,
+                "scope": scope or "all",
+                "hits": len(hits),
+                "top_score": round(float(hits[0].get("score", 0.0)), 6) if hits else 0.0,
+                "ms": round(ms, 2),
+            }
+            with log_path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, separators=(",", ":")) + "\n")
+        except Exception:
+            pass
+
+    def _summarize_query_telemetry(self, max_entries: int = 500) -> dict[str, Any]:
+        log_path = self.cache_dir / "query_telemetry.jsonl"
+        if not log_path.exists():
+            return {"total_calls": 0, "zero_hit_calls": 0, "zero_hit_rate": 0.0, "p50_ms": 0.0, "p95_ms": 0.0}
+        try:
+            lines = [ln for ln in log_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+            recent = lines[-max_entries:]
+            latencies: list[float] = []
+            zero_hits = 0
+            for ln in recent:
+                obj = json.loads(ln)
+                if int(obj.get("hits", 0)) == 0:
+                    zero_hits += 1
+                latencies.append(float(obj.get("ms", 0.0)))
+            total = len(latencies)
+            if total == 0:
+                return {"total_calls": 0, "zero_hit_calls": 0, "zero_hit_rate": 0.0, "p50_ms": 0.0, "p95_ms": 0.0}
+            latencies.sort()
+            p50 = latencies[int(0.50 * (total - 1))]
+            p95 = latencies[int(0.95 * (total - 1))]
+            return {
+                "total_calls": total,
+                "zero_hit_calls": zero_hits,
+                "zero_hit_rate": round(zero_hits / total, 4),
+                "p50_ms": round(p50, 2),
+                "p95_ms": round(p95, 2),
+            }
+        except Exception:
+            return {"total_calls": 0, "zero_hit_calls": 0, "zero_hit_rate": 0.0, "p50_ms": 0.0, "p95_ms": 0.0}
+
     def search(
         self,
         query: str,
@@ -1258,12 +1341,14 @@ class MemoryStore:
         include_hermes_sessions: bool = False,
         include_expired: bool = False,
         max_bytes: int = 5500,
+        _log_telemetry: bool = True,
     ) -> list[dict[str, Any]]:
         """Pre-filtered hybrid RRF search.
 
         mode='facts' (default) searches curated sources first with bounded transcript fallback;
         mode='sessions' searches historical transcripts/codex logs; mode='all' searches all local sources.
         """
+        t0 = time.monotonic()
         if mode not in _VALID_SEARCH_MODES:
             raise ValueError(f"Invalid search mode {mode!r}; expected one of {_VALID_SEARCH_MODES}")
         if scope:
@@ -1315,7 +1400,10 @@ class MemoryStore:
             hits.sort(key=lambda x: x["score"], reverse=True)
             hits = hits[:limit]
 
-        return self._bound_results(hits, max_bytes=max_bytes)
+        bounded = self._bound_results(hits, max_bytes=max_bytes)
+        if _log_telemetry:
+            self._record_query_telemetry("memory_search", mode, scope, bounded, (time.monotonic() - t0) * 1000.0)
+        return bounded
 
     def _run_hybrid_query(
         self,
@@ -1397,44 +1485,31 @@ class MemoryStore:
 
                 if q_vec_bytes is not None and self._vec_enabled:
                     try:
-                        vec_k = min(max(k_cand * 3, 200), 500) if where_clauses else k_cand
-                        vec_rows = conn.execute(
-                            "SELECT rowid, distance FROM documents_vec WHERE embedding MATCH ? AND k = ? ORDER BY distance",
-                            (q_vec_bytes, vec_k),
-                        ).fetchall()
-                        if vec_rows:
-                            raw_ids = [int(r["rowid"]) for r in vec_rows if float(r["distance"]) <= 1.28]
-                            if raw_ids:
-                                ph = ",".join("?" for _ in raw_ids)
-                                elig = {
-                                    int(r["seq"])
-                                    for r in conn.execute(
-                                        f"SELECT d.seq FROM documents d WHERE d.seq IN ({ph}) {where_sql}",
-                                        (*raw_ids, *where_params),
-                                    ).fetchall()
-                                }
-                                r_idx = 0
-                                for rid in raw_ids:
-                                    if rid in elig:
-                                        r_idx += 1
-                                        vec_ranks[rid] = r_idx
-                                        if r_idx >= k_cand:
-                                            break
-                        # Exact eligible-subset fallback prevents narrow-scope vector starvation above vec_k
-                        if where_clauses and len(vec_ranks) < limit:
+                        use_exact = False
+                        elig_count = 0
+                        if where_clauses:
+                            elig_count = int(
+                                conn.execute(
+                                    f"SELECT COUNT(*) FROM documents d WHERE 1=1 {where_sql}",
+                                    tuple(where_params),
+                                ).fetchone()[0]
+                            )
+                            use_exact = elig_count <= 2000
+
+                        if use_exact:
                             elig_rows = conn.execute(
                                 f"""
                                 SELECT d.seq, v.embedding
                                 FROM documents d
                                 JOIN documents_vec v ON v.rowid = d.seq
                                 WHERE 1=1 {where_sql}
-                                LIMIT 500
                                 """,
                                 tuple(where_params),
                             ).fetchall()
                             if elig_rows:
                                 q_arr = np.frombuffer(q_vec_bytes, dtype=np.float32)
-                                dist_pairs: list[tuple[float, int]] = []
+                                seqs_list: list[int] = []
+                                vecs_list: list[np.ndarray] = []
                                 for er in elig_rows:
                                     eb = er["embedding"]
                                     if not eb:
@@ -1442,11 +1517,40 @@ class MemoryStore:
                                     e_arr = np.frombuffer(eb, dtype=np.float32)
                                     if e_arr.shape != q_arr.shape:
                                         continue
-                                    dist = float(np.linalg.norm(q_arr - e_arr))
-                                    if dist <= 1.28:
-                                        dist_pairs.append((dist, int(er["seq"])))
-                                dist_pairs.sort(key=lambda x: x[0])
-                                vec_ranks = {rid: idx for idx, (_, rid) in enumerate(dist_pairs[:k_cand], start=1)}
+                                    seqs_list.append(int(er["seq"]))
+                                    vecs_list.append(e_arr)
+                                if vecs_list:
+                                    mat = np.stack(vecs_list)
+                                    cos = mat @ q_arr
+                                    dists = np.sqrt(np.maximum(0.0, 2.0 * (1.0 - cos)))
+                                    keep_idx = np.where(dists <= VEC_MAX_L2)[0]
+                                    if keep_idx.size > 0:
+                                        order = keep_idx[np.argsort(dists[keep_idx])][:k_cand]
+                                        vec_ranks = {seqs_list[int(i)]: rank for rank, i in enumerate(order, start=1)}
+                        else:
+                            vec_k = min(max(k_cand * 3, 200), 500) if where_clauses else k_cand
+                            vec_rows = conn.execute(
+                                "SELECT rowid, distance FROM documents_vec WHERE embedding MATCH ? AND k = ? ORDER BY distance",
+                                (q_vec_bytes, vec_k),
+                            ).fetchall()
+                            if vec_rows:
+                                raw_ids = [int(r["rowid"]) for r in vec_rows if float(r["distance"]) <= VEC_MAX_L2]
+                                if raw_ids:
+                                    ph = ",".join("?" for _ in raw_ids)
+                                    elig = {
+                                        int(r["seq"])
+                                        for r in conn.execute(
+                                            f"SELECT d.seq FROM documents d WHERE d.seq IN ({ph}) {where_sql}",
+                                            (*raw_ids, *where_params),
+                                        ).fetchall()
+                                    }
+                                    r_idx = 0
+                                    for rid in raw_ids:
+                                        if rid in elig:
+                                            r_idx += 1
+                                            vec_ranks[rid] = r_idx
+                                            if r_idx >= k_cand:
+                                                break
                     except sqlite3.OperationalError:
                         pass
 
@@ -1484,7 +1588,7 @@ class MemoryStore:
                 multiplier = max(MIN_DECAY, math.exp(-math.log(2.0) * age_days / HALF_LIFE_DAYS))
 
             if doc["trust_tier"] == "user_verified":
-                multiplier *= 1.2
+                multiplier *= 1.03
             elif doc["trust_tier"] == "untrusted_external":
                 multiplier *= 0.7
 
@@ -1546,6 +1650,7 @@ class MemoryStore:
         include_hermes: bool = True,
     ) -> list[dict[str, Any]]:
         """Dedicated historical transcript & Hermes session search with lineage dedup and cron demotion."""
+        t0 = time.monotonic()
         if conversation_id:
             prefix = f"agy:{conversation_id[:12]}:%"
             with self._db_lock:
@@ -1576,16 +1681,21 @@ class MemoryStore:
                 }
                 for r in rows
             ]
-            return self._bound_results(hits, max_bytes=5500)
+            bounded = self._bound_results(hits, max_bytes=5500)
+            self._record_query_telemetry("session_search", "conversation_id", scope, bounded, (time.monotonic() - t0) * 1000.0)
+            return bounded
 
-        return self.search(
+        bounded = self.search(
             query=query,
             limit=limit,
             scope=scope,
             mode="sessions",
             include_hermes_sessions=include_hermes,
             max_bytes=5500,
+            _log_telemetry=False,
         )
+        self._record_query_telemetry("session_search", "sessions", scope, bounded, (time.monotonic() - t0) * 1000.0)
+        return bounded
 
     def build_context_pack(
         self,
@@ -1596,6 +1706,7 @@ class MemoryStore:
         max_chars: int = 1800,
     ) -> dict[str, Any]:
         """Build a compact, scope-safe context brief for /swarm or subagent worker assignments."""
+        t0 = time.monotonic()
         resolved_scope = scope or stable_project_scope(cwd, self.redaction_cfg)
         allow_private = (resolved_scope == "private_ops") and (audience != "codex") and (not self.is_codex_ro)
 
@@ -1611,29 +1722,41 @@ class MemoryStore:
                 first_line = " ".join(ln.strip() for ln in ent["body"].splitlines()[1:] if ln.strip())[:140]
                 constraints.append(f"- {ent['title']}: {first_line}")
 
-        # Pre-filter by scope before ranking so unrelated scopes never crowd out eligible facts
-        candidate_hits: list[dict[str, Any]] = []
+        # Pre-filter by scope before ranking and reserve up to 2 slots for matching scoped facts
+        scoped_hits: list[dict[str, Any]] = []
         if resolved_scope.startswith("project:"):
-            candidate_hits.extend(
-                self.search(query=task, limit=4, scope=resolved_scope, mode="facts", include_hermes_sessions=False)
+            scoped_hits = self.search(
+                query=task, limit=4, scope=resolved_scope, mode="facts", include_hermes_sessions=False, _log_telemetry=False
             )
-        candidate_hits.extend(
-            self.search(query=task, limit=4, scope="global", mode="facts", include_hermes_sessions=False)
+        elif allow_private:
+            scoped_hits = self.search(
+                query=task, limit=4, scope="private_ops", mode="facts", include_hermes_sessions=False, _log_telemetry=False
+            )
+        global_hits = self.search(
+            query=task, limit=4, scope="global", mode="facts", include_hermes_sessions=False, _log_telemetry=False
         )
-        if allow_private:
-            candidate_hits.extend(
-                self.search(query=task, limit=2, scope="private_ops", mode="facts", include_hermes_sessions=False)
-            )
+
+        selected_hits: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
-        facts: list[str] = []
-        for h in sorted(candidate_hits, key=lambda x: x["score"], reverse=True):
+        for h in scoped_hits[:2]:
+            if h["id"] not in seen_ids:
+                selected_hits.append(h)
+                seen_ids.add(h["id"])
+        for h in sorted(global_hits + scoped_hits[2:], key=lambda x: x["score"], reverse=True):
             if h["id"] in seen_ids:
                 continue
+            selected_hits.append(h)
             seen_ids.add(h["id"])
-            snip = " ".join((h.get("snippet") or "").splitlines())[:180]
-            facts.append(f"- [{h['id']}] {h['title']}: {snip}")
-            if len(facts) >= 4:
+            if len(selected_hits) >= 4:
                 break
+
+        facts: list[str] = []
+        for h in selected_hits[:4]:
+            raw_lines = [ln.strip() for ln in (h.get("snippet") or "").splitlines() if ln.strip()]
+            if raw_lines and raw_lines[0].startswith("#"):
+                raw_lines = raw_lines[1:]
+            snip = " ".join(raw_lines)[:180]
+            facts.append(f"- [{h['id']}] {h['title']}: {snip}")
 
         lines = [
             f"[Context Pack | scope={resolved_scope} | audience={audience}]",
@@ -1643,6 +1766,7 @@ class MemoryStore:
             *(facts[:4] or ["- (none)"]),
         ]
         brief = "\n".join(lines)[:max_chars]
+        self._record_query_telemetry("context_pack", "facts", resolved_scope, selected_hits, (time.monotonic() - t0) * 1000.0)
         return {
             "scope": resolved_scope,
             "audience": audience,
@@ -1786,6 +1910,18 @@ class MemoryStore:
             finally:
                 conn.close()
 
+    def get_cursor_scope(self, conversation_id: str) -> str:
+        with self._db_lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT scope FROM transcript_cursors WHERE conversation_id = ?",
+                    (conversation_id,),
+                ).fetchone()
+                return str(row["scope"] or "") if row else ""
+            finally:
+                conn.close()
+
     def set_cursor(
         self,
         conversation_id: str,
@@ -1793,14 +1929,16 @@ class MemoryStore:
         last_step_index: int,
         byte_offset: int = 0,
         cwd: str = "",
+        scope: str | None = None,
     ) -> None:
+        scope_val = (scope or "").strip()
         with self._db_lock:
             conn = self._connect()
             try:
                 conn.execute(
                     """
-                    INSERT INTO transcript_cursors(conversation_id, transcript_path, last_step_index, byte_offset, cwd, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                    INSERT INTO transcript_cursors(conversation_id, transcript_path, last_step_index, byte_offset, cwd, scope, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(conversation_id) DO UPDATE SET
                         transcript_path = excluded.transcript_path,
                         last_step_index = CASE
@@ -1818,13 +1956,120 @@ class MemoryStore:
                             WHEN excluded.cwd != '' THEN excluded.cwd
                             ELSE transcript_cursors.cwd
                         END,
+                        scope = CASE
+                            WHEN transcript_cursors.scope = 'private_ops' OR excluded.scope = 'private_ops'
+                            THEN 'private_ops'
+                            WHEN excluded.scope != '' THEN excluded.scope
+                            ELSE transcript_cursors.scope
+                        END,
                         updated_at = excluded.updated_at
                     """,
-                    (conversation_id, transcript_path, last_step_index, int(byte_offset), cwd or "", _utc_now_iso()),
+                    (conversation_id, transcript_path, last_step_index, int(byte_offset), cwd or "", scope_val, _utc_now_iso()),
                 )
                 conn.commit()
             finally:
                 conn.close()
+
+    def promote_conversation_scope(self, conversation_id: str, scope: str = "private_ops") -> int:
+        """Promote all existing chunks of a conversation to `scope` (updating FTS5 consistently)."""
+        validate_scope(scope)
+        prefix = f"agy:{conversation_id[:12]}:%"
+        promoted = 0
+        with self._db_lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT seq, title, body, source, scope FROM documents WHERE id LIKE ? AND scope != ?",
+                    (prefix, scope),
+                ).fetchall()
+                for r in rows:
+                    seq = int(r["seq"])
+                    conn.execute(
+                        "INSERT INTO documents_fts(documents_fts, rowid, title, body, source, scope) VALUES ('delete', ?, ?, ?, ?, ?)",
+                        (seq, r["title"], r["body"], r["source"], r["scope"]),
+                    )
+                    conn.execute("UPDATE documents SET scope = ? WHERE seq = ?", (scope, seq))
+                    conn.execute(
+                        "INSERT INTO documents_fts(rowid, title, body, source, scope) VALUES (?, ?, ?, ?, ?)",
+                        (seq, r["title"], r["body"], r["source"], scope),
+                    )
+                    promoted += 1
+                conn.execute(
+                    "UPDATE transcript_cursors SET scope = ? WHERE conversation_id = ? OR conversation_id LIKE ?",
+                    (scope, conversation_id, f"{conversation_id[:12]}%"),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        return promoted
+
+    def repair_mixed_conversation_scopes(self) -> dict[str, int]:
+        """Make private_ops sticky across conversations and re-check all non-private docs against redaction hints."""
+        with self._db_lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT seq, id, path, title, body, source, scope FROM documents WHERE source = 'antigravity'"
+                ).fetchall()
+                other_rows = conn.execute(
+                    "SELECT seq, id, path, title, body, source, scope FROM documents WHERE source != 'antigravity' AND scope != 'private_ops'"
+                ).fetchall()
+            finally:
+                conn.close()
+
+        private_prefixes: set[str] = set()
+        by_prefix: dict[str, list[sqlite3.Row]] = {}
+        for r in rows:
+            parts = str(r["id"]).split(":")
+            if len(parts) < 2:
+                continue
+            pref = parts[1]
+            by_prefix.setdefault(pref, []).append(r)
+            if r["scope"] == "private_ops":
+                private_prefixes.add(pref)
+            elif infer_scope(f"{r['title']}\n{r['body']}", r["path"] or "", self.redaction_cfg) == "private_ops":
+                private_prefixes.add(pref)
+
+        convs_promoted = 0
+        chunks_promoted = 0
+        for pref in sorted(private_prefixes):
+            needs = any(r["scope"] != "private_ops" for r in by_prefix.get(pref, []))
+            if not needs:
+                continue
+            cnt = self.promote_conversation_scope(pref, "private_ops")
+            if cnt > 0:
+                convs_promoted += 1
+                chunks_promoted += cnt
+
+        other_promoted = 0
+        to_promote = [
+            r for r in other_rows
+            if infer_scope(f"{r['title']}\n{r['body']}", r["path"] or "", self.redaction_cfg) == "private_ops"
+        ]
+        if to_promote:
+            with self._db_lock:
+                conn = self._connect()
+                try:
+                    for r in to_promote:
+                        seq = int(r["seq"])
+                        conn.execute(
+                            "INSERT INTO documents_fts(documents_fts, rowid, title, body, source, scope) VALUES ('delete', ?, ?, ?, ?, ?)",
+                            (seq, r["title"], r["body"], r["source"], r["scope"]),
+                        )
+                        conn.execute("UPDATE documents SET scope = 'private_ops' WHERE seq = ?", (seq,))
+                        conn.execute(
+                            "INSERT INTO documents_fts(rowid, title, body, source, scope) VALUES (?, ?, ?, ?, ?)",
+                            (seq, r["title"], r["body"], r["source"], "private_ops"),
+                        )
+                        other_promoted += 1
+                    conn.commit()
+                finally:
+                    conn.close()
+        return {
+            "conversations_promoted": convs_promoted,
+            "chunks_promoted": chunks_promoted,
+            "other_docs_promoted": other_promoted,
+        }
 
     def status(self) -> dict[str, Any]:
         tomb_ids, tomb_hashes, tomb_rows = self.load_tombstones()
@@ -1874,4 +2119,5 @@ class MemoryStore:
             "vector_error": self._vec_error or self._embed_error,
             "hermes_federation": hermes_status,
             "hermes_sessions_total": hermes_sessions,
+            "query_telemetry": self._summarize_query_telemetry(),
         }

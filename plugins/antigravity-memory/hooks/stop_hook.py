@@ -35,6 +35,10 @@ def main() -> None:
         conv_id = str(payload.get("conversationId") or "").strip()
         transcript_path = str(payload.get("transcriptPath") or "").strip()
         cwd = str(payload.get("cwd") or "").strip()
+        if not cwd:
+            ws = payload.get("workspacePaths")
+            if isinstance(ws, list) and ws:
+                cwd = str(ws[0] or "").strip()
         term_reason = str(payload.get("terminationReason") or "").strip()
 
         if not conv_id or not transcript_path:
@@ -67,7 +71,8 @@ def main() -> None:
         )
         cache_dir.mkdir(parents=True, exist_ok=True)
         log_path = cache_dir / "indexer.log"
-        py_bin = CODE_ROOT / ".venv" / "bin" / "python"
+        venv_py = CODE_ROOT / ".venv" / "bin" / "python"
+        py_bin = str(venv_py) if venv_py.exists() else sys.executable
         indexer = CODE_ROOT / "scripts" / "index_transcript.py"
 
         with log_path.open("ab") as log_f:

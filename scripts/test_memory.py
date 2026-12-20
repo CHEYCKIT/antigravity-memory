@@ -21,9 +21,9 @@ from antigravity_memory.redactor import (
     scan_threat_content,
 )
 from antigravity_memory.skill_linter import apply_skill_candidate, propose_skill
-from antigravity_memory.store import MemoryStore
+from antigravity_memory.store import MemoryStore, _is_cron_or_consolidation, _safe_fts_query
 from scripts.consolidate import _isolated_git_commit
-from scripts.index_transcript import _summarize_tool_step, index_one
+from scripts.index_transcript import _extract_turns_incremental, _summarize_tool_step, index_one
 
 
 def _make_isolated_root(tmp: Path) -> tuple[Path, Path]:
@@ -290,12 +290,152 @@ def test_skill_state_machine_isolated_git_and_hooks() -> None:
         assert usage_data["demo-workflow"]["views"] == 5, f"Lost concurrent updates: {usage_data}"
 
 
+def test_ranking_stopwords_sticky_scope_tool_extraction_and_telemetry() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root, cache = _make_isolated_root(Path(td))
+        store = MemoryStore(root_dir=root, cache_dir=cache)
+
+        # 1. Stopword filtering (preserves fallback when all tokens are stopwords)
+        assert '"how"' not in _safe_fts_query("how to configure the local compute server")
+        assert '"compute"' in _safe_fts_query("how to configure the local compute server")
+        assert _safe_fts_query("to be or not") != ""
+
+        # 2. Ranking calibration: #1 agent_local doc MUST beat lower-ranked user_verified docs
+        store.add_memory(
+            "Dedicated Linux Build Server",
+            "Bare metal Linux server host build-node-01 with discrete GPU for profiling and builds.",
+            scope="global",
+            trust_tier="agent_local",
+            evergreen=True,
+        )
+        for i in range(6):
+            store.add_memory(
+                f"User Policy {i}",
+                f"General server policy note {i} mentioning compute guidelines and GPU safety rules.",
+                scope="global",
+                trust_tier="user_verified",
+                evergreen=True,
+            )
+        hits = store.search("Dedicated Linux build-node-01 server and GPU", limit=4, mode="facts")
+        assert hits and hits[0]["title"] == "Dedicated Linux Build Server", f"Expected agent_local #1, got: {hits}"
+
+        # 3. Noise rejection: unrelated gibberish returns 0 hits
+        gib = store.search("nonexistent xyzzy foobarbaz 99999", limit=4, mode="facts")
+        assert gib == [], f"Expected 0 hits for gibberish, got: {gib}"
+
+        # 4. Exact subset vector scoring works even with >500 noisy session docs
+        with store._db_lock:
+            conn = store._connect()
+            try:
+                fake_vec = b"\x00" * (512 * 4)
+                for i in range(520):
+                    cur = conn.execute(
+                        "INSERT INTO documents(id,path,title,source,trust_tier,scope,valid_from,valid_to,ingested_at,content_hash,body,evergreen) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (f"agy:noise{i:04d}:0-1", "/tmp/n.jsonl", f"Noise {i}", "antigravity", "agent_local", "global", "2026-12-19T00:00:00Z", None, "2026-12-19T00:00:00Z", f"h{i}", f"Noise body {i}", 0),
+                    )
+                    if store._vec_enabled:
+                        conn.execute("INSERT INTO documents_vec(rowid, embedding) VALUES (?, ?)", (cur.lastrowid, fake_vec))
+                conn.commit()
+            finally:
+                conn.close()
+        fact_hits = store.search("Dedicated Linux Build Server", limit=3, mode="facts")
+        assert fact_hits and fact_hits[0]["title"] == "Dedicated Linux Build Server"
+
+        # 5. Sticky private_ops conversation scope (retroactive + forward + ro blocked)
+        priv_tp = Path(td) / "priv_conv.jsonl"
+        priv_tp.write_text(
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-20T10:00:00Z", "content": "Hello ALPHA_EARLY_GLOBAL_TOKEN"}) + "\n",
+            encoding="utf-8",
+        )
+        r_a = index_one("privconv123456", priv_tp, "", store)
+        assert r_a["scope"] == "global"
+        with priv_tp.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"step_index": 1, "type": "USER_INPUT", "created_at": "2026-12-20T10:01:00Z", "content": "Check private-ops runbook BETA_PRIVATE_TRIGGER"}) + "\n")
+        r_b = index_one("privconv123456", priv_tp, "", store)
+        assert r_b["scope"] == "private_ops"
+        with priv_tp.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"step_index": 2, "type": "USER_INPUT", "created_at": "2026-12-20T10:02:00Z", "content": "Follow up question GAMMA_LATER_TOKEN"}) + "\n")
+        r_c = index_one("privconv123456", priv_tp, "", store)
+        assert r_c["scope"] == "private_ops"
+        ro_store = MemoryStore(root_dir=root, cache_dir=cache, access_mode="ro")
+        for tok in ("ALPHA_EARLY_GLOBAL_TOKEN", "BETA_PRIVATE_TRIGGER", "GAMMA_LATER_TOKEN"):
+            assert ro_store.session_search(tok, include_hermes=False) == [], f"ro mode leaked {tok}!"
+        assert store.get_cursor_scope("privconv123456") == "private_ops"
+
+        # 6. Real tool_calls extraction (skips update_focus, CHECKPOINT, and GENERIC)
+        tc_tp = Path(td) / "tc.jsonl"
+        tc_lines = [
+            {"step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-20T11:00:00Z", "content": "Run checks"},
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-20T11:00:01Z",
+                "tool_calls": [
+                    {"name": "update_focus", "args": {"focus": "working"}},
+                    {"name": "run_command", "args": {"CommandLine": "pytest"}},
+                    {"name": "call_mcp_tool", "args": {"ServerName": "mem", "ToolName": "memory_search"}},
+                ],
+            },
+            {"step_index": 2, "type": "GENERIC", "status": "DONE", "created_at": "2026-12-20T11:00:02Z", "content": "OK"},
+            {"step_index": 3, "type": "GENERIC", "status": "DONE", "exit_code": 0, "created_at": "2026-12-20T11:00:03Z", "content": "ok"},
+            {"step_index": 4, "type": "GENERIC", "status": "DONE", "created_at": "2026-12-20T11:00:04Z", "content": "{}"},
+            {"step_index": 5, "type": "CHECKPOINT", "status": "DONE", "created_at": "2026-12-20T11:00:05Z", "content": "snap"},
+        ]
+        tc_tp.write_text("\n".join(json.dumps(x) for x in tc_lines) + "\n", encoding="utf-8")
+        _, _, turns = _extract_turns_incremental(tc_tp, -1, 0)
+        tool_texts = [t["text"] for t in turns if t["role"] == "tool"]
+        assert tool_texts == ["[tool:run_command exit=0]", "[tool:mcp:memory_search ok]"], f"Unexpected tool markers: {tool_texts}"
+        assert _summarize_tool_step({"type": "GENERIC", "status": "DONE", "content": "ok"}) is None
+
+        # 7. Updated cron title demotion
+        assert _is_cron_or_consolidation("Session abc: Run autonomous hands-free nightly memory consolidation", "summary")
+        assert _is_cron_or_consolidation("Session xyz", "Nightly memory consolidation completed")
+
+        # 8. stop_hook.py workspacePaths fallback
+        stop_py = ROOT / "plugins" / "antigravity-memory" / "hooks" / "stop_hook.py"
+        ws_tp = Path(td) / "ws.jsonl"
+        ws_tp.write_text(
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-20T12:00:00Z", "content": "WORKSPACE_FALLBACK_NEEDLE"}) + "\n",
+            encoding="utf-8",
+        )
+        env = dict(os.environ, ANTIGRAVITY_MEMORY_ROOT=str(root), ANTIGRAVITY_MEMORY_CACHE_DIR=str(cache))
+        subprocess.run(
+            [sys.executable, str(stop_py)],
+            input=json.dumps({"conversationId": "wsconv123456", "transcriptPath": str(ws_tp), "cwd": "", "workspacePaths": ["/tmp/my-ws-repo"]}),
+            text=True,
+            capture_output=True,
+            env=env,
+            check=True,
+        )
+        import time
+        for _ in range(30):
+            if store.get_cursor_state("wsconv123456")[3] == "/tmp/my-ws-repo":
+                break
+            time.sleep(0.1)
+        assert store.get_cursor_state("wsconv123456")[3] == "/tmp/my-ws-repo", "stop_hook missed workspacePaths fallback!"
+
+        # 9. context_pack title dedup & private_ops slot guarantee
+        store.add_memory("Secret Ops Runbook", "Rotate keys using hardware token only.", scope="private_ops", trust_tier="agent_local", evergreen=True)
+        cp = store.build_context_pack(task="Rotate keys using hardware token", scope="private_ops", audience="swarm")
+        assert "Secret Ops Runbook" in cp["brief"], f"private_ops fact crowded out: {cp['brief']}"
+        assert "## Secret Ops Runbook" not in cp["brief"], f"Leading heading not stripped from snippet: {cp['brief']}"
+
+        # 10. Privacy-safe query telemetry (never stores raw query text)
+        tlog = cache / "query_telemetry.jsonl"
+        assert tlog.exists()
+        raw_tlog = tlog.read_text(encoding="utf-8")
+        assert "xyzzy" not in raw_tlog and "Rotate keys" not in raw_tlog, "Telemetry leaked raw query text!"
+        tstat = store.status()["query_telemetry"]
+        assert tstat["total_calls"] >= 4 and tstat["zero_hit_calls"] >= 1
+
+
 def main() -> None:
     tests = [
         test_privacy_manifest_classifier_precision_and_egress,
         test_concurrency_metadata_sync_candidates_and_rebuild,
         test_retrieval_chunking_file_switch_and_tool_markers,
         test_skill_state_machine_isolated_git_and_hooks,
+        test_ranking_stopwords_sticky_scope_tool_extraction_and_telemetry,
     ]
     for fn in tests:
         fn()

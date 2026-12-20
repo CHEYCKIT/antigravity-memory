@@ -11,13 +11,15 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+CODE_ROOT = Path(__file__).resolve().parents[1]
 ROOT = Path(
     os.environ.get("ANTIGRAVITY_MEMORY_ROOT")
     or os.environ.get("AGENT_BRAIN_ROOT")
-    or Path(__file__).resolve().parents[1]
+    or CODE_ROOT
 )
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+for _p in (str(CODE_ROOT), str(ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from antigravity_memory.redactor import (
     infer_scope,
@@ -45,13 +47,39 @@ def _clean_turn_text(text: str) -> str:
     return cleaned.strip()
 
 
-def _summarize_tool_step(obj: dict) -> str | None:
-    """Extract a compact <=120-char terminal verification marker; never invent 'ok' for pending/unknown states."""
+_SKIP_TOOL_NAMES = frozenset({"update_focus", "update_steps"})
+
+
+def _extract_tool_call_names(obj: dict) -> list[str]:
+    tool_calls = obj.get("tool_calls")
+    if not isinstance(tool_calls, list):
+        return []
+    names: list[str] = []
+    for tc in tool_calls:
+        if not isinstance(tc, dict):
+            continue
+        raw_name = str(tc.get("name") or "").strip()
+        if not raw_name:
+            continue
+        if raw_name == "call_mcp_tool":
+            args = tc.get("args") or {}
+            if isinstance(args, dict):
+                mcp_name = str(args.get("ToolName") or args.get("ServerName") or "tool").strip().strip('"')
+                names.append(f"mcp:{mcp_name}")
+            else:
+                names.append("mcp:tool")
+        else:
+            names.append(raw_name)
+    return names
+
+
+def _summarize_tool_step(obj: dict, inferred_name: str | None = None) -> str | None:
+    """Extract a compact <=120-char terminal verification marker; never invent 'ok' or '[tool:GENERIC]'."""
     st = str(obj.get("type") or "")
-    if st in ("USER_INPUT", "PLANNER_RESPONSE", "SYSTEM_MESSAGE"):
+    if st in ("USER_INPUT", "PLANNER_RESPONSE", "SYSTEM_MESSAGE", "CHECKPOINT"):
         return None
-    tool_name = str(obj.get("tool_name") or obj.get("name") or st).strip()
-    if not tool_name:
+    raw_name = str(obj.get("tool_name") or obj.get("name") or inferred_name or "").strip()
+    if not raw_name or raw_name.upper() == "GENERIC" or raw_name in _SKIP_TOOL_NAMES:
         return None
     status = str(obj.get("status") or "").strip().lower()
     raw_out = str(obj.get("output") or obj.get("content") or obj.get("error") or "")
@@ -59,15 +87,18 @@ def _summarize_tool_step(obj: dict) -> str | None:
     if status in ("pending", "running", "queued", "in_progress"):
         return None
     if status in ("canceled", "cancelled"):
-        return f"[tool:{tool_name} canceled]"
+        return f"[tool:{raw_name} canceled]"
+    exit_code = obj.get("exit_code")
+    if isinstance(exit_code, int):
+        return f"[tool:{raw_name} exit={exit_code}]"
     m = _EXIT_CODE_RE.search(raw_out[:400])
     if m:
-        return f"[tool:{tool_name} exit={m.group(1)}]"
+        return f"[tool:{raw_name} exit={m.group(1)}]"
     if "error" in status or "fail" in status or obj.get("error"):
         err_snip = " ".join(scrub_text(str(obj.get("error") or raw_out[:80])).split())[:80]
-        return f"[tool:{tool_name} error: {err_snip}]"
+        return f"[tool:{raw_name} error: {err_snip}]"
     if status in ("done", "completed", "success", "succeeded", "ok"):
-        return f"[tool:{tool_name} ok]"
+        return f"[tool:{raw_name} ok]"
     return None
 
 
@@ -102,6 +133,7 @@ def _extract_turns_incremental(
     seek_pos = byte_offset if 0 <= byte_offset <= file_size else 0
     max_idx = min_step_index
     turns: list[dict] = []
+    pending_tools: list[str] = []
 
     with transcript_path.open("rb") as f:
         if seek_pos > 0:
@@ -128,10 +160,16 @@ def _extract_turns_incremental(
                 continue
             if step_idx > max_idx:
                 max_idx = step_idx
+            step_type = obj.get("type")
             if step_idx <= min_step_index:
+                if step_type == "PLANNER_RESPONSE":
+                    pending_tools.extend(_extract_tool_call_names(obj))
+                elif step_type not in ("USER_INPUT", "SYSTEM_MESSAGE", "CHECKPOINT") and pending_tools:
+                    pending_tools.pop(0)
                 continue
 
-            step_type = obj.get("type")
+            if step_type == "PLANNER_RESPONSE":
+                pending_tools.extend(_extract_tool_call_names(obj))
             if step_type in ("USER_INPUT", "PLANNER_RESPONSE"):
                 content = obj.get("content")
                 if not isinstance(content, str):
@@ -147,8 +185,9 @@ def _extract_turns_incremental(
                     "text": cleaned_text,
                 }
                 turns.extend(_split_long_turn(base_turn))
-            else:
-                marker = _summarize_tool_step(obj)
+            elif step_type not in ("SYSTEM_MESSAGE", "CHECKPOINT"):
+                inferred = pending_tools.pop(0) if pending_tools else None
+                marker = _summarize_tool_step(obj, inferred_name=inferred)
                 if marker:
                     turns.append(
                         {
@@ -182,7 +221,7 @@ def _chunk_turns(turns: list[dict], target_chars: int = TARGET_CHUNK_CHARS) -> l
 
 def index_one(conversation_id: str, transcript_path: Path, cwd: str, store: MemoryStore) -> dict:
     """Locked incremental transcript indexing safe against concurrent Stop & consolidate calls."""
-    cfg = load_redaction_config(ROOT)
+    cfg = store.redaction_cfg
     if is_denied_path(cwd, cfg) or is_denied_path(str(transcript_path), cfg):
         return {"skipped": "denied_path"}
     if not transcript_path.exists():
@@ -194,10 +233,12 @@ def index_one(conversation_id: str, transcript_path: Path, cwd: str, store: Memo
         fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
         try:
             last_idx, last_offset, stored_path, stored_cwd = store.get_cursor_state(conversation_id)
+            sticky_scope = store.get_cursor_scope(conversation_id)
             effective_cwd = (cwd or "").strip() or stored_cwd
             # Reset byte_offset if switching files (e.g. transcript.jsonl -> transcript_full.jsonl)
             seek_offset = last_offset if stored_path == str(transcript_path) else 0
             max_idx, new_offset, turns = _extract_turns_incremental(transcript_path, last_idx, seek_offset)
+            conv_private = (sticky_scope == "private_ops") or (infer_scope("", effective_cwd, cfg) == "private_ops")
             if not turns:
                 if max_idx > last_idx or new_offset != last_offset or stored_path != str(transcript_path):
                     store.set_cursor(
@@ -206,6 +247,7 @@ def index_one(conversation_id: str, transcript_path: Path, cwd: str, store: Memo
                         max_idx,
                         byte_offset=new_offset,
                         cwd=effective_cwd,
+                        scope="private_ops" if conv_private else None,
                     )
                 return {"indexed": 0, "last_step_index": max_idx}
 
@@ -216,11 +258,10 @@ def index_one(conversation_id: str, transcript_path: Path, cwd: str, store: Memo
             base_title = f"Session {conversation_id[:8]}: {title_hint}"
 
             chunks = _chunk_turns(turns, target_chars=TARGET_CHUNK_CHARS)
-            indexed_count = 0
-            last_doc_id = ""
-            last_scope = "global"
-
+            prepared_chunks: list[tuple[int, list[dict], str, str]] = []
             for ch_idx, ch_turns in enumerate(chunks):
+                if not any(t["role"] in ("user", "assistant") for t in ch_turns):
+                    continue
                 first_ts = ch_turns[0]["created_at"] or datetime.now(timezone.utc).replace(microsecond=0).isoformat()
                 rendered: list[str] = []
                 for t in ch_turns:
@@ -231,13 +272,19 @@ def index_one(conversation_id: str, transcript_path: Path, cwd: str, store: Memo
                         part_suffix = f" part {t['part']}" if t.get("part") else ""
                         rendered.append(f"**{t['role']}** (step {t['step_index']}{part_suffix}):\n{cleaned}")
                 body = "\n\n".join(rendered)
-                if not any(t["role"] in ("user", "assistant") for t in ch_turns):
-                    continue
+                if infer_scope(body, effective_cwd, cfg) == "private_ops":
+                    conv_private = True
+                prepared_chunks.append((ch_idx, ch_turns, first_ts, body))
 
-                scope = infer_scope(body, effective_cwd, cfg)
-                if effective_cwd and scope == "global":
-                    scope = stable_project_scope(effective_cwd, cfg)
+            if conv_private:
+                store.promote_conversation_scope(conversation_id, "private_ops")
 
+            indexed_count = 0
+            last_doc_id = ""
+            last_scope = "private_ops" if conv_private else (stable_project_scope(effective_cwd, cfg) if effective_cwd else "global")
+
+            for ch_idx, ch_turns, first_ts, body in prepared_chunks:
+                scope = "private_ops" if conv_private else last_scope
                 part_tag = f":p{ch_idx}" if len(chunks) > 1 and ch_turns[0]["step_index"] == ch_turns[-1]["step_index"] else ""
                 doc_id = f"agy:{conversation_id[:12]}:{ch_turns[0]['step_index']}-{ch_turns[-1]['step_index']}{part_tag}"
                 ok = store.upsert_document(
@@ -263,6 +310,7 @@ def index_one(conversation_id: str, transcript_path: Path, cwd: str, store: Memo
                 max_idx,
                 byte_offset=new_offset,
                 cwd=effective_cwd,
+                scope="private_ops" if conv_private else last_scope,
             )
             return {
                 "indexed": indexed_count,

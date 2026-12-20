@@ -17,14 +17,14 @@ Most agent memory setups fail in one of two ways: either they dump huge static f
 
 | Feature | Concrete Benefit |
 | :--- | :--- |
-| **Hybrid Local Search (FTS5 + `sqlite-vec` RRF)** | Combines exact keyword precision (SQLite BM25) with local semantic vectors (`minishlab/potion-retrieval-32M`, 100% offline after first install) using Reciprocal Rank Fusion and bi-temporal recency decay—fast, accurate recall with **$0 embedding API cost**. |
+| **Hybrid Local Search (FTS5 + `sqlite-vec` RRF)** | Combines stopword-filtered keyword precision (SQLite BM25) with exact local vector scoring (`minishlab/potion-retrieval-32M`, `RRF_K=20`, gentle `1.03x` `user_verified` tie-breaker, `VEC_MAX_L2=1.22` noise cutoff, 100% offline after first install)—fast, accurate recall with **$0 embedding API cost**. |
 | **Cache-Safe Static `SessionStart` Manifest** | Injects a deterministic, scope-filtered `<= 2.6 KB` index of your standing preferences (`vault/USER.md`) and evergreen topic headings (`vault/MEMORY.md`). Your prompt cache stays warm and agents fetch full details on demand via `memory_get`. |
 | **Non-Blocking `< 50 ms` Transcript Indexing** | The `Stop` hook spawns a detached, lock-serialized indexer that incrementally reads new turns by byte offset into bounded `<= 3.5 KB` chunks—never delaying your replies and never truncating long responses. |
 | **Zero-Nag Active Learning** | Instead of burning tens of thousands of tokens on per-turn background LLM reviewers, the foreground agent stages verified facts (`memory_propose`) and skill improvements (`skill_propose`) while concrete proof is already in context. |
 | **Linted Autonomous Skill Graduation** | Repeated verified workflows (`>= 2` independent sessions, or an explicit user correction) can patch existing `SKILL.md` files or graduate new skills automatically—guarded by YAML/size linting, differential secret & prompt-injection scanning, and `base_sha256` optimistic locking. |
-| **Defense-in-Depth Privacy & Scopes** | Automatically scrubs API keys, PEM keys, Bearer tokens, and `.env` secrets; scans for prompt injections and invisible Unicode overrides; isolates `private_ops`, `project:<repo>`, and `global` scopes; and enforces read-only (`ro`) mode for external or cross-vendor clients. |
+| **Defense-in-Depth Privacy & Scopes** | Automatically scrubs API keys, PEM keys, Bearer tokens, and `.env` secrets; scans for prompt injections and invisible Unicode overrides; isolates `private_ops` (sticky across entire conversations and retroactive on re-index), `project:<repo>`, and `global` scopes; and enforces read-only (`ro`) mode for external or cross-vendor clients. |
 | **Git-Native Markdown Source of Truth** | Every durable memory lives in human-readable Markdown (`vault/USER.md`, `vault/MEMORY.md`). SQLite (`~/.cache/antigravity-memory/index.db`) is a disposable derived index you can rebuild anytime, and `vault/tombstones.jsonl` guarantees revoked facts stay deleted forever. |
-| **Isolated Nightly Consolidation** | Optional hands-free 3:00 AM consolidation paginates new activity via monotonic `seq` watermarks, distills staged candidates, and commits vault/skill updates using an isolated temporary `GIT_INDEX_FILE` that never touches your unrelated staged files. |
+| **Isolated Nightly Consolidation** | Optional hands-free 3:00 AM consolidation paginates new activity via monotonic `seq` watermarks, reports `skill_usage` + `vault_hygiene` (evergreen counts, `SessionStart` bytes, oversized chunks, mixed-scope conversations), compacts overlapping entries, and commits vault/skill updates using an isolated temporary `GIT_INDEX_FILE`. |
 
 ---
 
@@ -99,7 +99,7 @@ When registered as an Antigravity plugin (`plugins/antigravity-memory/`), four l
    - `SessionStart` ([session_start.py](plugins/antigravity-memory/hooks/session_start.py)) — Emits a deterministic, cache-friendly manifest filtered to the active workspace's scope (`global` + matching `project:<repo>`, never leaking `private_ops` into general sessions).
    - `PreInvocation` ([pre_invocation.py](plugins/antigravity-memory/hooks/pre_invocation.py)) — Fires only on turn 0 when you explicitly reference past work (*"remember when..."*, *"last time..."*, *"as we discussed..."*), nudging the agent to check memory before guessing.
    - `PostToolUse` ([post_tool_skill_usage.py](plugins/antigravity-memory/hooks/post_tool_skill_usage.py)) — Concurrency-safe (`flock`) usage counter for `SKILL.md` reads stored in `~/.cache/antigravity-memory/skill_usage.json`.
-   - `Stop` ([stop_hook.py](plugins/antigravity-memory/hooks/stop_hook.py)) — Spawns [index_transcript.py](scripts/index_transcript.py) detached in `< 50 ms`, incrementally indexing `transcript_full.jsonl` with secret scrubbing and compact tool exit-code markers.
+   - `Stop` ([stop_hook.py](plugins/antigravity-memory/hooks/stop_hook.py)) — Spawns [index_transcript.py](scripts/index_transcript.py) detached in `< 50 ms` (with `workspacePaths` fallback), incrementally indexing `transcript_full.jsonl` with secret scrubbing, sticky per-conversation `private_ops` isolation, and real `tool_calls` exit-code markers.
 2. **Standing Rules ([AGENTS.md](plugins/antigravity-memory/rules/AGENTS.md)):** Instructs the agent when to recall, how to stage verified learnings without nagging, how to respect trust tiers, and how to compartmentalize `private_ops`.
 3. **Consolidation Skill ([memory-consolidate/SKILL.md](plugins/antigravity-memory/skills/memory-consolidate/SKILL.md)):** Deterministic sleep-time runbook for paginating `memory_recent`, resolving candidates, applying surgical `memory_patch` updates, graduating qualifying skills, and committing cleanly.
 4. **Stdio MCP Server ([antigravity_memory/server.py](antigravity_memory/server.py)):** Exposes 14 tools in `full` mode, or 6 strictly read-only, `private_ops`-filtered tools in `ro` mode.
@@ -117,7 +117,7 @@ When registered as an Antigravity plugin (`plugins/antigravity-memory/`), four l
 | `memory_get` | Fetches full redacted content and metadata by `doc_id` (or `id`), with safe UTF-8 byte pagination (`offset`, `max_bytes`). |
 | `memory_recent` | Deterministically enumerates newly indexed documents after a monotonic `since_seq` watermark (`next_seq`, `head_seq`). |
 | `context_pack` | Builds a compact, scope-safe brief (standing constraints + relevant facts, `private_ops` excluded) for briefing `/swarm` or subagent workers. |
-| `memory_status` | Reports document counts by source/scope/trust tier, transcript cursors, tombstone count, and vector engine health. |
+| `memory_status` | Reports document counts by source/scope/trust tier, transcript cursors, tombstone count, vector engine health, and privacy-safe `query_telemetry` (latency p50/p95 + zero-hit rate, never storing query text). |
 
 ### Active Learning & Vault Management (`full` mode only)
 
@@ -170,10 +170,11 @@ Run the isolated temporary-directory regression suite (tests privacy isolation, 
 .venv/bin/python scripts/test_memory.py
 ```
 
-Run manual consolidation dry-run or commit:
+Run manual consolidation dry-run, legacy rechunking, or commit:
 
 ```bash
 .venv/bin/python scripts/consolidate.py --dry-run
+.venv/bin/python scripts/consolidate.py --rechunk-oversized
 .venv/bin/python scripts/consolidate.py --commit
 ```
 
