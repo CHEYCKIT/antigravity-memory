@@ -1,6 +1,6 @@
 # Agent Installation Runbook
 
-> **For AI Agents:** Follow these steps verbatim to bolt **Antigravity Memory** onto the user's Google Antigravity setup. All steps are idempotent and non-destructive. Do not overwrite existing `vault/USER.md`, `vault/MEMORY.md`, `config/redaction.json`, or unrelated entries in `~/.gemini/config/plugins.json`.
+> **For AI Agents:** Follow Steps 1–8 to install **Antigravity Memory** on a fresh setup, or jump straight to **[Upgrading an Existing Installation](#upgrading-an-existing-installation)** to update an existing install. All steps are idempotent and non-destructive. Do not overwrite existing `vault/USER.md`, `vault/MEMORY.md`, `config/redaction.json`, or unrelated entries in `~/.gemini/config/plugins.json`.
 
 ## 1. Choose Install Directory & Clone
 
@@ -115,3 +115,73 @@ Run both diagnostic checks and verify both pass with zero failures:
 ```
 
 Once both report `PASS`, inform the user to **restart Google Antigravity** so the plugin, hooks, and MCP server activate, and offer to help them customize `vault/USER.md` and `config/redaction.json`.
+
+---
+
+## Upgrading an Existing Installation
+
+Use this procedure when **Antigravity Memory** is already installed and you need to update it to the latest version (including v1.1 hybrid ranking fixes, sticky `private_ops` conversation scoping, real `tool_calls` extraction, and privacy-safe query telemetry).
+
+### 1. Locate the Existing `INSTALL_DIR`
+
+Read `~/.gemini/config/plugins.json` and find the entry ending in `antigravity-memory/plugins` (its parent directory is `INSTALL_DIR`; default fallback `~/antigravity-memory`). Resolve it to an absolute path.
+
+### 2. Pull the Latest Code (Non-Destructive)
+
+User-local files (`vault/USER.md`, `vault/MEMORY.md`, `vault/tombstones.jsonl`, `config/redaction.json`, `plugins/antigravity-memory/mcp_config.json`, and `plugins/antigravity-memory/hooks.json`) are gitignored and preserved automatically. Check local status first:
+
+```bash
+git -C "$INSTALL_DIR" status --short
+git -C "$INSTALL_DIR" fetch origin
+```
+
+- If clean (or only untracked local files):
+  ```bash
+  git -C "$INSTALL_DIR" pull --ff-only origin main
+  ```
+- If the user has committed local vault or skill edits on `main`:
+  ```bash
+  git -C "$INSTALL_DIR" pull --rebase --autostash origin main
+  ```
+
+Never overwrite or delete `vault/USER.md`, `vault/MEMORY.md`, `vault/tombstones.jsonl`, or `config/redaction.json`.
+
+### 3. Sync Python Dependencies in `.venv`
+
+```bash
+cd "$INSTALL_DIR"
+if command -v uv >/dev/null 2>&1; then
+  uv pip install --python .venv/bin/python -r requirements.txt
+else
+  .venv/bin/python -m pip install -r requirements.txt
+fi
+```
+
+### 4. Reconcile Plugin Configs & Optional Nightly Sidecar
+
+- Diff `plugins/antigravity-memory/hooks.json` against `hooks.example.json` and `mcp_config.json` against `mcp_config.example.json`. Add any newly introduced hook entries while preserving custom paths or environment variables.
+- If `~/.gemini/config/sidecars/nightly-memory-consolidation/sidecar.json` exists, update its prompt and `access_grants` to match the template in Step 7 above (in particular, add `"read_file(<HOME>/.cache/antigravity-memory/skill_usage.json)"` and the evergreen compaction instruction) while preserving the user's `<INSTALL_DIR>`, `<HOME>`, and `<TZ>`.
+
+### 5. Migrate Index, Repair Scopes & Re-Chunk Legacy Transcripts
+
+Run the single idempotent migration command:
+
+```bash
+"$INSTALL_DIR/.venv/bin/python" "$INSTALL_DIR/scripts/consolidate.py" --rechunk-oversized
+```
+
+This automatically:
+- Applies SQLite schema auto-migrations (including the sticky `transcript_cursors.scope` column).
+- Enforces sticky `private_ops` across all existing conversations and re-evaluates non-private documents against your current `config/redaction.json` hints.
+- Re-chunks legacy `>5 KB` or `[tool:GENERIC]` transcript entries using real `PLANNER_RESPONSE.tool_calls` markers.
+
+Review the printed `vault_hygiene` summary: if `session_start_manifest_bytes` is close to `2600` or `evergreen_by_scope.global` exceeds ~18 entries, offer to compact overlapping `vault/MEMORY.md` entries (via `memory_patch` + `memory_revoke`) and reconcile any stale contradictions in `vault/USER.md`.
+
+### 6. Verify & Restart
+
+```bash
+"$INSTALL_DIR/.venv/bin/python" "$INSTALL_DIR/scripts/doctor.py"
+"$INSTALL_DIR/.venv/bin/python" "$INSTALL_DIR/scripts/test_memory.py"
+```
+
+Once both report `PASS` (with `mixed_scope_conversations: 0` in the `consolidate.py` output), tell the user to **restart Google Antigravity** (or reload MCP servers) so the running `antigravity-memory` MCP server loads the updated code.

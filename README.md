@@ -46,6 +46,13 @@ Want hands-free 3:00 AM sleep-time consolidation and skill graduation too?
 
 Your agent will follow **[AGENT_INSTALL.md](AGENT_INSTALL.md)** to clone the repo, create an isolated `.venv`, pre-cache the local offline embedding model, initialize starter `vault/` and `config/redaction.json` templates without overwriting anything, register the plugin in `~/.gemini/config/plugins.json`, and run `scripts/doctor.py` + `scripts/test_memory.py` to verify every check passes before asking you to restart Antigravity.
 
+### Already Installed? Update With Your Agent
+
+> **Prompt (update existing install):**
+> ```text
+> Update my Antigravity Memory installation to the latest version from https://github.com/Lord-Bogdanoff/antigravity-memory following the "Upgrading an Existing Installation" section of its AGENT_INSTALL.md.
+> ```
+
 ### Customize After Install (Optional)
 
 - Edit **`vault/USER.md`** to add your standing preferences and coding rules (injected cleanly at session start).
