@@ -54,7 +54,11 @@ def _atomic_write_text(path: Path, text: str) -> None:
 
 @contextlib.contextmanager
 def _skill_lock(root_dir: Path, name: str) -> Iterator[None]:
-    cache_dir = Path(os.environ.get("AGENT_BRAIN_CACHE_DIR") or Path.home() / ".cache" / "agent-brain")
+    cache_dir = Path(
+        os.environ.get("ANTIGRAVITY_MEMORY_CACHE_DIR")
+        or os.environ.get("AGENT_BRAIN_CACHE_DIR")
+        or Path.home() / ".cache" / "antigravity-memory"
+    )
     lock_dir = cache_dir / "skill_locks"
     lock_dir.mkdir(parents=True, exist_ok=True)
     lock_file = lock_dir / f"{name}.lock"
@@ -151,6 +155,26 @@ def lint_skill(
     }
 
 
+def _resolve_lineage_key(evidence: str, lineage_id: str | None = None) -> str:
+    """Derive a stable independence key so differently worded claims from the same session count once."""
+    if lineage_id and str(lineage_id).strip():
+        return f"id:{scrub_text(str(lineage_id)).strip().lower()}"
+    text = evidence or ""
+    m = re.search(r"\bagy:([0-9a-f][0-9a-f-]{5,})", text, re.IGNORECASE)
+    if m:
+        return f"agy:{m.group(1).lower()}"
+    m = re.search(r"\b(?:session|conv|conversation)\s+([A-Za-z0-9][A-Za-z0-9_-]{0,48})\b", text, re.IGNORECASE)
+    if m:
+        return f"session:{m.group(1).lower()}"
+    m = re.search(r"\bcommit\s+([0-9a-f]{7,40})\b", text, re.IGNORECASE)
+    if m:
+        return f"commit:{m.group(1).lower()}"
+    m = re.search(r"\b(PR|issue)\s*#(\d+)\b", text, re.IGNORECASE)
+    if m:
+        return f"{m.group(1).lower()}:{m.group(2)}"
+    return "unattributed"
+
+
 def propose_skill(
     root_dir: Path,
     action: str,
@@ -162,6 +186,7 @@ def propose_skill(
     old_string: str | None = None,
     new_string: str | None = None,
     base_sha256: str | None = None,
+    lineage_id: str | None = None,
 ) -> dict[str, Any]:
     """Stage a linted skill creation or patch candidate under vault/candidate-skills/."""
     if action not in ("create", "patch"):
@@ -213,6 +238,7 @@ def propose_skill(
         cur_base = sha256_text(existing_content) if existing_content is not None else None
         # Only accumulate evidence when reinforcing the SAME staged revision (same action, base, and proposed hash)
         prior_lineages: list[str] = []
+        prior_keys: list[str] = []
         if cand_path.exists():
             try:
                 prev = json.loads(cand_path.read_text(encoding="utf-8"))
@@ -223,11 +249,21 @@ def propose_skill(
                     and prev.get("proposed_sha256") == lint["sha256"]
                 ):
                     prior_lineages = list(prev.get("evidence_lineages") or [])
+                    if isinstance(prev.get("evidence_lineage_keys"), list):
+                        prior_keys = [str(k) for k in prev["evidence_lineage_keys"] if k]
+                    else:
+                        for ev_item in prior_lineages:
+                            k = _resolve_lineage_key(str(ev_item))
+                            if k not in prior_keys:
+                                prior_keys.append(k)
             except Exception:
                 pass
         clean_ev = scrub_text(evidence).strip()
+        lineage_key = _resolve_lineage_key(clean_ev, lineage_id=lineage_id)
         if clean_ev not in prior_lineages:
             prior_lineages.append(clean_ev)
+        if lineage_key not in prior_keys:
+            prior_keys.append(lineage_key)
 
         record = {
             "name": name,
@@ -235,7 +271,8 @@ def propose_skill(
             "status": "staged",
             "updated_at": now_iso,
             "evidence_lineages": prior_lineages,
-            "evidence_count": len(prior_lineages),
+            "evidence_lineage_keys": prior_keys,
+            "evidence_count": len(prior_keys),
             "verification": scrub_text(verification).strip(),
             "negative_trigger": scrub_text(negative_trigger).strip(),
             "base_sha256": cur_base,
@@ -248,7 +285,8 @@ def propose_skill(
             "staged": True,
             "name": name,
             "action": action,
-            "evidence_count": len(prior_lineages),
+            "lineage_key": lineage_key,
+            "evidence_count": len(prior_keys),
             "proposed_sha256": lint["sha256"],
             "warnings": lint["warnings"],
             "candidate_path": str(cand_path.relative_to(root_dir)),

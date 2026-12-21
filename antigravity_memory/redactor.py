@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -218,6 +219,65 @@ def stable_project_scope(cwd: str, config: dict[str, Any] | None = None) -> str:
         slug = name
     slug = re.sub(r"[^A-Za-z0-9._-]+", "-", slug).strip("-")
     return f"project:{slug}" if slug else DEFAULT_SCOPE
+
+
+def is_expired(valid_to: str | None) -> bool:
+    """Return True if an ISO-8601 valid_to timestamp is in the past (UTC)."""
+    if not valid_to:
+        return False
+    try:
+        s = str(valid_to).strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return datetime.now(timezone.utc) > dt
+    except Exception:
+        return False
+
+
+def load_tombstone_ids(vault_dir: Path) -> set[str]:
+    """Load revoked document IDs from vault/tombstones.jsonl safely."""
+    tpath = vault_dir / "tombstones.jsonl"
+    ids: set[str] = set()
+    if not tpath.exists():
+        return ids
+    try:
+        for line in tpath.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            if obj.get("id"):
+                ids.add(str(obj["id"]))
+    except OSError:
+        return ids
+    return ids
+
+
+def is_entry_eligible(
+    entry: dict[str, Any],
+    session_scope: str,
+    allow_private: bool | None = None,
+    tomb_ids: set[str] | None = None,
+) -> bool:
+    """Shared eligibility check enforcing tombstones, expiration, and scope isolation."""
+    if tomb_ids and str(entry.get("id") or "") in tomb_ids:
+        return False
+    if is_expired(entry.get("valid_to")):
+        return False
+    escope = str(entry.get("scope") or DEFAULT_SCOPE)
+    if escope == "private_ops":
+        return allow_private if allow_private is not None else (session_scope == "private_ops")
+    if escope == "global":
+        return True
+    if escope.startswith("project:"):
+        return escope == session_scope
+    return False
 
 
 def check_codex_egress(prompt: str, cwd: str = "", config: dict[str, Any] | None = None) -> list[str]:

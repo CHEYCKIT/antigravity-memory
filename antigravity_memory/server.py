@@ -8,13 +8,15 @@ import sys
 from pathlib import Path
 
 # Allow running directly as a script (`python /path/to/server.py`)
+_CODE_ROOT = Path(__file__).resolve().parents[1]
 _ROOT = Path(
     os.environ.get("ANTIGRAVITY_MEMORY_ROOT")
     or os.environ.get("AGENT_BRAIN_ROOT")
-    or Path(__file__).resolve().parents[1]
+    or _CODE_ROOT
 )
-if str(_ROOT) not in sys.path:
-    sys.path.insert(0, str(_ROOT))
+for _p in (str(_CODE_ROOT), str(_ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from mcp.server.mcpserver import MCPServer
 
@@ -44,10 +46,53 @@ def memory_search(
     include_hermes_sessions: bool = False,
     include_expired: bool = False,
 ) -> str:
-    """Pre-filtered hybrid search. Defaults to curated facts (mode='facts', inline-bounded); use session_search for raw chat history."""
-    hits = _get_store().search(
+    """Pre-filtered hybrid search. Defaults to curated facts in `results`; unverified transcript fallbacks are separated into `historical_fallback`."""
+    store = _get_store()
+    lim = max(1, min(limit, 20))
+    if source is None and mode == "facts":
+        curated = store.search(
+            query=query,
+            limit=lim,
+            scope=scope,
+            source=None,
+            mode="facts",
+            include_hermes_sessions=False,
+            include_expired=include_expired,
+            include_session_fallback=False,
+        )
+        fallback: list[dict] = []
+        if len(curated) < min(2, lim):
+            fb_lim = max(1, lim - len(curated))
+            fallback = store.search(
+                query=query,
+                limit=fb_lim,
+                scope=scope,
+                mode="sessions",
+                include_hermes_sessions=include_hermes_sessions,
+                include_expired=include_expired,
+                _log_telemetry=False,
+            )
+        elif include_hermes_sessions:
+            fallback = [
+                h for h in store.search_hermes_sessions(query, limit=min(2, lim))
+                if not scope or h["scope"] == scope
+            ]
+        payload: dict = {
+            "count": len(curated),
+            "mode": mode,
+            "results": curated,
+            "historical_fallback_count": len(fallback),
+            "historical_fallback": fallback,
+        }
+        if fallback:
+            payload["historical_fallback_note"] = (
+                "Fallback items are unverified historical transcripts/sessions; verify before treating as current fact."
+            )
+        return json.dumps(payload, ensure_ascii=False, indent=2)
+
+    hits = store.search(
         query=query,
-        limit=max(1, min(limit, 20)),
+        limit=lim,
         scope=scope,
         source=source,
         mode=mode,
@@ -134,8 +179,9 @@ if os.environ.get("ANTIGRAVITY_MEMORY_ACCESS_MODE", os.environ.get("AGENT_BRAIN_
         trust_tier: str = "agent_local",
         evergreen: bool = False,
         valid_to: str | None = None,
+        supersedes: str | None = None,
     ) -> str:
-        """Store a new secret-scrubbed, threat-scanned memory entry. Defaults to agent_local; use user_verified only for explicit user statements."""
+        """Store a new secret-scrubbed, threat-scanned memory entry. Pass supersedes=<doc_id> to atomically retire a replaced memory; evergreen writes also return similar_existing."""
         res = _get_store().add_memory(
             title=title,
             content=content,
@@ -143,6 +189,7 @@ if os.environ.get("ANTIGRAVITY_MEMORY_ACCESS_MODE", os.environ.get("AGENT_BRAIN_
             trust_tier=trust_tier,
             evergreen=evergreen,
             valid_to=valid_to,
+            supersedes=supersedes,
         )
         return json.dumps(res, ensure_ascii=False, indent=2)
 
@@ -154,8 +201,9 @@ if os.environ.get("ANTIGRAVITY_MEMORY_ACCESS_MODE", os.environ.get("AGENT_BRAIN_
         scope: str | None = None,
         valid_to: str | None = None,
         trust_tier: str | None = None,
+        verified: bool = False,
     ) -> str:
-        """Surgically patch an existing vault memory block without clobbering unrelated sections."""
+        """Surgically patch an existing vault memory block. Set verified=True only when the underlying fact was freshly re-verified."""
         res = _get_store().patch_memory(
             doc_id=doc_id,
             old_text=old_text,
@@ -163,6 +211,7 @@ if os.environ.get("ANTIGRAVITY_MEMORY_ACCESS_MODE", os.environ.get("AGENT_BRAIN_
             scope=scope,
             valid_to=valid_to,
             trust_tier=trust_tier,
+            verified=verified,
         )
         return json.dumps(res, ensure_ascii=False, indent=2)
 
@@ -227,8 +276,9 @@ if os.environ.get("ANTIGRAVITY_MEMORY_ACCESS_MODE", os.environ.get("AGENT_BRAIN_
         old_string: str | None = None,
         new_string: str | None = None,
         base_sha256: str | None = None,
+        lineage_id: str | None = None,
     ) -> str:
-        """Stage a linted, security-scanned skill patch or new umbrella skill candidate (patch existing skills first)."""
+        """Stage a linted, security-scanned skill patch or new umbrella skill candidate (patch existing skills first). Pass lineage_id (e.g. conversation ID) to prove independent evidence lineages."""
         res = propose_skill(
             root_dir=_ROOT,
             action=action,
@@ -240,6 +290,7 @@ if os.environ.get("ANTIGRAVITY_MEMORY_ACCESS_MODE", os.environ.get("AGENT_BRAIN_
             old_string=old_string,
             new_string=new_string,
             base_sha256=base_sha256,
+            lineage_id=lineage_id,
         )
         return json.dumps(res, ensure_ascii=False, indent=2)
 

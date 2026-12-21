@@ -24,6 +24,8 @@ from .redactor import (
     contains_suspicious_directives,
     infer_scope,
     is_denied_path,
+    is_entry_eligible,
+    is_expired,
     load_redaction_config,
     scan_threat_content,
     scrub_text,
@@ -142,11 +144,8 @@ def _normalize_vec(vec: np.ndarray) -> bytes:
     return arr.tobytes()
 
 
-def _safe_fts_query(query: str, use_or: bool = False) -> str:
+def _filtered_query_terms(query: str) -> list[str]:
     tokens = _FTS_TOKEN_RE.findall(query or "")
-    if not tokens:
-        return ""
-    # Deduplicate while preserving order
     seen: set[str] = set()
     uniq_all: list[str] = []
     uniq_filtered: list[str] = []
@@ -154,13 +153,18 @@ def _safe_fts_query(query: str, use_or: bool = False) -> str:
         low = tok.lower()
         if low not in seen:
             seen.add(low)
-            quoted = f'"{tok}"'
-            uniq_all.append(quoted)
+            uniq_all.append(tok)
             if low not in _FTS_STOPWORDS:
-                uniq_filtered.append(quoted)
-    uniq = uniq_filtered if uniq_filtered else uniq_all
+                uniq_filtered.append(tok)
+    return (uniq_filtered if uniq_filtered else uniq_all)[:16]
+
+
+def _safe_fts_query(query: str, use_or: bool = False) -> str:
+    terms = _filtered_query_terms(query)
+    if not terms:
+        return ""
     joiner = " OR " if use_or else " "
-    return joiner.join(uniq[:16])
+    return joiner.join(f'"{t}"' for t in terms)
 
 
 def _parse_iso_age_days(iso_str: str | None) -> float:
@@ -180,18 +184,7 @@ def _parse_iso_age_days(iso_str: str | None) -> float:
 
 
 def _is_expired(valid_to: str | None) -> bool:
-    if not valid_to:
-        return False
-    try:
-        s = valid_to.strip()
-        if s.endswith("Z"):
-            s = s[:-1] + "+00:00"
-        dt = datetime.fromisoformat(s)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return datetime.now(timezone.utc) > dt
-    except Exception:
-        return False
+    return is_expired(valid_to)
 
 
 class MemoryStore:
@@ -793,6 +786,7 @@ class MemoryStore:
         trust_tier: str = "agent_local",
         evergreen: bool = False,
         valid_to: str | None = None,
+        supersedes: str | None = None,
     ) -> dict[str, Any]:
         if self.is_codex_ro:
             raise PermissionError("memory_add is disabled in codex-ro mode")
@@ -810,19 +804,38 @@ class MemoryStore:
         if not clean_title or not clean_content:
             raise ValueError("Both title and content must be non-empty after redaction")
 
+        supersedes_id = (supersedes or "").strip() or None
+        if supersedes_id:
+            with self._db_lock:
+                conn = self._connect()
+                try:
+                    target_row = conn.execute(
+                        "SELECT id, path, source FROM documents WHERE id = ?",
+                        (supersedes_id,),
+                    ).fetchone()
+                finally:
+                    conn.close()
+            if not target_row:
+                raise ValueError(f"Cannot supersede missing document: {supersedes_id}")
+            if "archives/" in str(target_row["path"]) or target_row["source"] == "antigravity":
+                raise ValueError(f"Cannot supersede immutable/archive document: {supersedes_id}")
+
         now_iso = _utc_now_iso()
         date_str = now_iso[:10]
         doc_id = f"mem:{date_str}:{uuid.uuid4().hex[:8]}"
-        meta = {
+        meta: dict[str, Any] = {
             "id": doc_id,
             "title": clean_title,
             "source": "agent_brain",
             "trust_tier": trust_tier,
             "scope": scope,
             "valid_from": now_iso,
+            "last_verified": now_iso,
             "valid_to": valid_to,
             "evergreen": bool(evergreen),
         }
+        if supersedes_id:
+            meta["supersedes"] = supersedes_id
 
         if evergreen:
             target = self.vault_dir / "MEMORY.md"
@@ -851,7 +864,38 @@ class MemoryStore:
                 valid_to=valid_to,
                 evergreen=evergreen,
             )
-        return {"id": doc_id, "path": rel_path, "indexed": ok, "scope": scope, "trust_tier": trust_tier}
+
+        if supersedes_id:
+            self.revoke_memory(supersedes_id, reason=f"Superseded by {doc_id}")
+
+        similar_existing: list[dict[str, Any]] = []
+        if evergreen and not supersedes_id:
+            sim_hits = self.search(
+                query=f"{clean_title} {clean_content[:200]}",
+                limit=4,
+                scope=scope,
+                mode="facts",
+                include_session_fallback=False,
+                _log_telemetry=False,
+            )
+            similar_existing = [
+                {"id": h["id"], "title": h["title"], "score": h["score"]}
+                for h in sim_hits
+                if h["id"] != doc_id and h.get("evergreen") and float(h.get("score", 0.0)) >= 0.16
+            ][:3]
+
+        out: dict[str, Any] = {
+            "id": doc_id,
+            "path": rel_path,
+            "indexed": ok,
+            "scope": scope,
+            "trust_tier": trust_tier,
+            "last_verified": now_iso,
+            "similar_existing": similar_existing,
+        }
+        if supersedes_id:
+            out["superseded"] = supersedes_id
+        return out
 
     def patch_memory(
         self,
@@ -861,6 +905,7 @@ class MemoryStore:
         scope: str | None = None,
         valid_to: str | None = None,
         trust_tier: str | None = None,
+        verified: bool = False,
     ) -> dict[str, Any]:
         """Surgically patch an existing vault memory block under vault_lock with atomic write."""
         if self.is_codex_ro:
@@ -927,6 +972,8 @@ class MemoryStore:
                         raise ValueError("Cannot set evergreen memory to untrusted_external")
                     meta["trust_tier"] = trust_tier
                 meta["updated_at"] = _utc_now_iso()
+                if verified:
+                    meta["last_verified"] = meta["updated_at"]
 
                 new_meta_line = f"<!-- ab:meta {json.dumps(meta, separators=(',', ':'))} -->"
                 updated_raw = raw[: m.start()] + new_meta_line + patched_chunk + raw[body_end:]
@@ -951,6 +998,8 @@ class MemoryStore:
                     "indexed": ok,
                     "scope": meta.get("scope"),
                     "trust_tier": meta.get("trust_tier"),
+                    "updated_at": meta["updated_at"],
+                    "last_verified": meta.get("last_verified") or meta.get("valid_from"),
                 }
             raise ValueError(f"Metadata block for {doc_id} not found in {rel_path}")
 
@@ -1259,6 +1308,7 @@ class MemoryStore:
                     "id": f"hermes:{sid}",
                     "title": scrub_text(title),
                     "source": "hermes_session",
+                    "kind": "unverified_transcript",
                     "trust_tier": "agent_local",
                     "scope": inferred,
                     "date": r["started_at"] or "",
@@ -1342,6 +1392,7 @@ class MemoryStore:
         include_expired: bool = False,
         max_bytes: int = 5500,
         _log_telemetry: bool = True,
+        include_session_fallback: bool = True,
     ) -> list[dict[str, Any]]:
         """Pre-filtered hybrid RRF search.
 
@@ -1375,7 +1426,7 @@ class MemoryStore:
 
         # If mode='facts' returned fewer than 2 curated hits and no explicit source was set,
         # backfill cleanly with bounded session hits (marked clearly by source).
-        if source is None and mode == "facts" and len(hits) < min(2, limit):
+        if include_session_fallback and source is None and mode == "facts" and len(hits) < min(2, limit):
             seen_ids = {h["id"] for h in hits}
             fallback = self._run_hybrid_query(
                 query=query,
@@ -1462,7 +1513,7 @@ class MemoryStore:
                             seen_set = set(seen_fts)
                             or_rows = conn.execute(
                                 f"""
-                                SELECT d.seq AS rowid
+                                SELECT d.seq AS rowid, d.title, d.body
                                 FROM documents_fts f
                                 JOIN documents d ON d.seq = f.rowid
                                 WHERE documents_fts MATCH ? {where_sql}
@@ -1471,13 +1522,22 @@ class MemoryStore:
                                 """,
                                 (fts_q_or, *where_params, k_cand),
                             ).fetchall()
+                            q_terms = _filtered_query_terms(query)
+                            require_two = len(q_terms) >= 3
                             for r in or_rows:
                                 rid = int(r["rowid"])
-                                if rid not in seen_set:
-                                    seen_set.add(rid)
-                                    seen_fts.append(rid)
-                                    if len(seen_fts) >= k_cand:
-                                        break
+                                if rid in seen_set:
+                                    continue
+                                if require_two:
+                                    hay = f"{r['title']} {r['body']}".lower()
+                                    hay_tokens = set(t.lower() for t in _FTS_TOKEN_RE.findall(hay))
+                                    overlap = sum(1 for qt in q_terms if qt.lower() in hay_tokens)
+                                    if overlap < 2:
+                                        continue
+                                seen_set.add(rid)
+                                seen_fts.append(rid)
+                                if len(seen_fts) >= k_cand:
+                                    break
                         for r_idx, rid in enumerate(seen_fts, start=1):
                             fts_ranks[rid] = r_idx
                     except sqlite3.OperationalError:
@@ -1601,6 +1661,7 @@ class MemoryStore:
                     "id": doc["id"],
                     "title": doc["title"],
                     "source": doc["source"],
+                    "kind": "curated_fact" if doc["source"] in _CURATED_SOURCES else "unverified_transcript",
                     "trust_tier": doc["trust_tier"],
                     "scope": doc["scope"],
                     "date": (doc["valid_from"] or "")[:10],
@@ -1671,6 +1732,7 @@ class MemoryStore:
                     "id": r["id"],
                     "title": r["title"],
                     "source": r["source"],
+                    "kind": "curated_fact" if r["source"] in _CURATED_SOURCES else "unverified_transcript",
                     "trust_tier": r["trust_tier"],
                     "scope": r["scope"],
                     "date": (r["valid_from"] or "")[:10],
@@ -1710,12 +1772,13 @@ class MemoryStore:
         resolved_scope = scope or stable_project_scope(cwd, self.redaction_cfg)
         allow_private = (resolved_scope == "private_ops") and (audience != "codex") and (not self.is_codex_ro)
 
-        # Pull standing constraints (global only unless allow_private)
+        # Pull standing constraints via shared eligibility (tombstones + expiration + scope)
+        tomb_ids, _, _ = self.load_tombstones()
         constraints: list[str] = []
         user_md = self.vault_dir / "USER.md"
         if user_md.exists():
             for ent in self.parse_markdown_file(user_md):
-                if ent["scope"] == "private_ops" and not allow_private:
+                if not is_entry_eligible(ent, resolved_scope, allow_private=allow_private, tomb_ids=tomb_ids):
                     continue
                 if scan_threat_content(ent["body"]):
                     continue
@@ -1726,14 +1789,14 @@ class MemoryStore:
         scoped_hits: list[dict[str, Any]] = []
         if resolved_scope.startswith("project:"):
             scoped_hits = self.search(
-                query=task, limit=4, scope=resolved_scope, mode="facts", include_hermes_sessions=False, _log_telemetry=False
+                query=task, limit=4, scope=resolved_scope, mode="facts", include_hermes_sessions=False, include_session_fallback=False, _log_telemetry=False
             )
         elif allow_private:
             scoped_hits = self.search(
-                query=task, limit=4, scope="private_ops", mode="facts", include_hermes_sessions=False, _log_telemetry=False
+                query=task, limit=4, scope="private_ops", mode="facts", include_hermes_sessions=False, include_session_fallback=False, _log_telemetry=False
             )
         global_hits = self.search(
-            query=task, limit=4, scope="global", mode="facts", include_hermes_sessions=False, _log_telemetry=False
+            query=task, limit=4, scope="global", mode="facts", include_hermes_sessions=False, include_session_fallback=False, _log_telemetry=False
         )
 
         selected_hits: list[dict[str, Any]] = []

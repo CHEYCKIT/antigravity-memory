@@ -112,9 +112,10 @@ Run both diagnostic checks and verify both pass with zero failures:
 ```bash
 "$INSTALL_DIR/.venv/bin/python" "$INSTALL_DIR/scripts/doctor.py"
 "$INSTALL_DIR/.venv/bin/python" "$INSTALL_DIR/scripts/test_memory.py"
+"$INSTALL_DIR/.venv/bin/python" "$INSTALL_DIR/scripts/eval_retrieval.py"
 ```
 
-Once both report `PASS`, inform the user to **restart Google Antigravity** so the plugin, hooks, and MCP server activate, and offer to help them customize `vault/USER.md` and `config/redaction.json`.
+Once all three report `PASS`, inform the user to **restart Google Antigravity** so the plugin, hooks, and MCP server activate, and offer to help them customize `vault/USER.md` and `config/redaction.json`.
 
 ---
 
@@ -182,6 +183,7 @@ Review the printed `vault_hygiene` summary: if `session_start_manifest_bytes` is
 ```bash
 "$INSTALL_DIR/.venv/bin/python" "$INSTALL_DIR/scripts/doctor.py"
 "$INSTALL_DIR/.venv/bin/python" "$INSTALL_DIR/scripts/test_memory.py"
+"$INSTALL_DIR/.venv/bin/python" "$INSTALL_DIR/scripts/eval_retrieval.py"
 ```
 
-Once both report `PASS` (with `mixed_scope_conversations: 0` in the `consolidate.py` output), tell the user to **restart Google Antigravity** (or reload MCP servers) so the running `antigravity-memory` MCP server loads the updated code.
+Once all three report `PASS` (with `mixed_scope_conversations: 0` in the `consolidate.py` output), tell the user to **restart Google Antigravity** (or reload MCP servers) so the running `antigravity-memory` MCP server loads the updated code.

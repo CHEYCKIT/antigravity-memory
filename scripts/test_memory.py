@@ -429,6 +429,156 @@ def test_ranking_stopwords_sticky_scope_tool_extraction_and_telemetry() -> None:
         assert tstat["total_calls"] >= 4 and tstat["zero_hit_calls"] >= 1
 
 
+def test_v12_eligibility_separation_supersedes_entity_cue_and_skill_lineage() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root, cache = _make_isolated_root(Path(td))
+        store = MemoryStore(root_dir=root, cache_dir=cache)
+
+        # 1. Shared eligibility in build_context_pack (expired, wrong project, tombstoned USER.md entries excluded)
+        (root / "vault" / "USER.md").write_text(
+            '<!-- ab:meta {"id":"u_ok","title":"Active Rule","scope":"global","trust_tier":"user_verified","evergreen":true} -->\n'
+            "## Active Rule\n\nKeep checks deterministic.\n\n"
+            '<!-- ab:meta {"id":"u_exp","title":"Expired Rule","scope":"global","trust_tier":"user_verified","valid_to":"2020-01-01T00:00:00+00:00","evergreen":true} -->\n'
+            "## Expired Rule\n\nEXPIRED_USER_RULE_TOKEN\n\n"
+            '<!-- ab:meta {"id":"u_proj","title":"Other Project Rule","scope":"project:other","trust_tier":"user_verified","evergreen":true} -->\n'
+            "## Other Project Rule\n\nWRONG_PROJECT_USER_TOKEN\n\n"
+            '<!-- ab:meta {"id":"u_tomb","title":"Revoked Rule","scope":"global","trust_tier":"user_verified","evergreen":true} -->\n'
+            "## Revoked Rule\n\nREVOKED_USER_RULE_TOKEN\n",
+            encoding="utf-8",
+        )
+        (root / "vault" / "tombstones.jsonl").write_text(json.dumps({"id": "u_tomb"}) + "\n", encoding="utf-8")
+        cp = store.build_context_pack(task="run checks", scope="global", audience="swarm")
+        assert "Active Rule" in cp["brief"]
+        assert "EXPIRED_USER_RULE_TOKEN" not in cp["brief"]
+        assert "WRONG_PROJECT_USER_TOKEN" not in cp["brief"]
+        assert "REVOKED_USER_RULE_TOKEN" not in cp["brief"]
+
+        # 2. First-class supersedes, similar_existing warning, and last_verified vs updated_at
+        old_m = store.add_memory(
+            "Widget Compute Ceiling Old",
+            "Limit Widget compute allocation to 50 percent on laptop hosts.",
+            scope="global",
+            trust_tier="user_verified",
+            evergreen=True,
+        )
+        dup_m = store.add_memory(
+            "Widget Compute Ceiling Duplicate",
+            "Limit Widget compute allocation to 80 percent total on laptop hosts.",
+            scope="global",
+            trust_tier="user_verified",
+            evergreen=True,
+        )
+        assert any(s["id"] == old_m["id"] for s in dup_m["similar_existing"]), f"Missing similar_existing warning: {dup_m}"
+        new_m = store.add_memory(
+            "Widget Compute Ceiling Final",
+            "Enforce Widget 80 percent total ceiling including OS.",
+            scope="global",
+            trust_tier="user_verified",
+            evergreen=True,
+            supersedes=old_m["id"],
+        )
+        assert new_m.get("superseded") == old_m["id"]
+        assert store.get_document(old_m["id"]) is None, "Superseded memory should be revoked!"
+        import re as _re
+        meta_before = {}
+        for mm in _re.finditer(r"<!--\s*ab:meta\s+(\{.*?\})\s*-->", (root / "vault" / "MEMORY.md").read_text(encoding="utf-8")):
+            obj = json.loads(mm.group(1))
+            if obj.get("id") == new_m["id"]:
+                meta_before = obj
+                break
+        assert meta_before.get("supersedes") == old_m["id"]
+        assert meta_before.get("last_verified")
+        mem_path = root / "vault" / "MEMORY.md"
+        mem_path.write_text(mem_path.read_text(encoding="utf-8").replace(f'"last_verified":"{meta_before["last_verified"]}"', '"last_verified":"2026-01-01T00:00:00+00:00"'), encoding="utf-8")
+        p1 = store.patch_memory(new_m["id"], "80 percent total", "80% TOTAL", verified=False)
+        assert p1["last_verified"] == "2026-01-01T00:00:00+00:00", f"verified=False should not bump last_verified: {p1}"
+        p2 = store.patch_memory(new_m["id"], "80% TOTAL", "80% total", verified=True)
+        assert p2["last_verified"] != "2026-01-01T00:00:00+00:00", f"verified=True must bump last_verified: {p2}"
+
+        # 3. MCP memory_search separates curated `results` from `historical_fallback`
+        store.upsert_document(
+            doc_id="agy:spec99990000:0-1",
+            path="/tmp/s.jsonl",
+            title="Speculative Session",
+            body="SPECULATIVE_TRANSCRIPT_NEEDLE_77 maybe port 8899 works",
+            source="antigravity",
+            trust_tier="agent_local",
+            scope="global",
+            evergreen=False,
+        )
+        srv = ROOT / "antigravity_memory" / "server.py"
+        env = dict(os.environ, ANTIGRAVITY_MEMORY_ROOT=str(root), ANTIGRAVITY_MEMORY_CACHE_DIR=str(cache))
+        proc = subprocess.Popen(
+            [sys.executable, str(srv)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        try:
+            def _rpc(req: dict) -> dict:
+                proc.stdin.write(json.dumps(req) + "\n")
+                proc.stdin.flush()
+                while True:
+                    line = proc.stdout.readline()
+                    msg = json.loads(line)
+                    if msg.get("id") == req["id"]:
+                        return msg
+
+            _rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}})
+            proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}) + "\n")
+            proc.stdin.flush()
+            sr = _rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "memory_search", "arguments": {"query": "SPECULATIVE_TRANSCRIPT_NEEDLE_77", "mode": "facts"}}})
+            parsed = json.loads(sr["result"]["content"][0]["text"])
+            assert parsed["count"] == 0 and parsed["results"] == [], f"Transcript leaked into curated results: {parsed}"
+            assert parsed["historical_fallback_count"] == 1
+            assert parsed["historical_fallback"][0]["kind"] == "unverified_transcript"
+            assert "historical_fallback_note" in parsed
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+        # 4. PreInvocation scoped entity recall (eligible matches trigger; private_ops NEVER leaks)
+        store.add_memory("Burnonomics Token Architecture", "Burnonomics design rules.", scope="global", evergreen=True)
+        store.add_memory("ShadowVault Secret Ops", "Internal secret vault.", scope="private_ops", evergreen=True)
+        pre_py = ROOT / "plugins" / "antigravity-memory" / "hooks" / "pre_invocation.py"
+        r_ent = subprocess.run(
+            [sys.executable, str(pre_py)],
+            input=json.dumps({"invocationNum": 0, "lastUserInput": "Let's work on Burnonomics today", "cwd": "/tmp/foo"}),
+            text=True,
+            capture_output=True,
+            env=env,
+            check=True,
+        )
+        assert "Burnonomics" in r_ent.stdout, f"Entity cue did not fire: {r_ent.stdout}"
+        r_priv = subprocess.run(
+            [sys.executable, str(pre_py)],
+            input=json.dumps({"invocationNum": 0, "lastUserInput": "Check ShadowVault status", "cwd": "/tmp/foo"}),
+            text=True,
+            capture_output=True,
+            env=env,
+            check=True,
+        )
+        assert r_priv.stdout.strip() == "{}", f"private_ops entity leaked into global PreInvocation: {r_priv.stdout}"
+
+        # 5. Distinct skill evidence lineage keys (reworded unattributed or same session count once!)
+        sk_content = (
+            "---\nname: lineage-test\n"
+            "description: Use when validating distinct skill evidence lineage checks in isolated tests.\n---\n"
+            "# Lineage Test\n\n1. Run check.\n"
+        )
+        s1 = propose_skill(root_dir=root, action="create", name="lineage-test", evidence="Saw this work once", verification="ok", negative_trigger="none", content=sk_content)
+        s2 = propose_skill(root_dir=root, action="create", name="lineage-test", evidence="Different wording for same unattributed event", verification="ok", negative_trigger="none", content=sk_content)
+        assert s1["evidence_count"] == 1 and s2["evidence_count"] == 1, f"Unattributed strings bypassed lineage check: {s2}"
+        s3 = propose_skill(root_dir=root, action="create", name="lineage-test", evidence="Session alpha ran first check", verification="ok", negative_trigger="none", content=sk_content)
+        s4 = propose_skill(root_dir=root, action="create", name="lineage-test", evidence="Session alpha ran second wording", verification="ok", negative_trigger="none", content=sk_content)
+        assert s3["evidence_count"] == 2 and s4["evidence_count"] == 2, f"Same session counted twice: {s4}"
+        s5 = propose_skill(root_dir=root, action="create", name="lineage-test", evidence="Independent replay verified", verification="ok", negative_trigger="none", content=sk_content, lineage_id="conv-xyz-999")
+        assert s5["evidence_count"] == 3
+
+
+
 def main() -> None:
     tests = [
         test_privacy_manifest_classifier_precision_and_egress,
@@ -436,6 +586,7 @@ def main() -> None:
         test_retrieval_chunking_file_switch_and_tool_markers,
         test_skill_state_machine_isolated_git_and_hooks,
         test_ranking_stopwords_sticky_scope_tool_extraction_and_telemetry,
+        test_v12_eligibility_separation_supersedes_entity_cue_and_skill_lineage,
     ]
     for fn in tests:
         fn()

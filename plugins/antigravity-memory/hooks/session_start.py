@@ -20,7 +20,9 @@ for _p in (str(CODE_ROOT), str(ROOT)):
 
 from antigravity_memory.redactor import (
     infer_scope,
+    is_entry_eligible,
     load_redaction_config,
+    load_tombstone_ids,
     scan_threat_content,
     stable_project_scope,
 )
@@ -84,30 +86,8 @@ def _parse_scoped_entries(md_path: Path, redaction_cfg: dict) -> list[dict]:
     return entries
 
 
-def _is_eligible(entry: dict, session_scope: str) -> bool:
-    if entry.get("valid_to"):
-        # Skip expired entries conservatively
-        from datetime import datetime, timezone
-
-        try:
-            s = str(entry["valid_to"]).strip()
-            if s.endswith("Z"):
-                s = s[:-1] + "+00:00"
-            dt = datetime.fromisoformat(s)
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            if datetime.now(timezone.utc) > dt:
-                return False
-        except Exception:
-            pass
-    escope = entry.get("scope") or "global"
-    if escope == "private_ops":
-        return session_scope == "private_ops"
-    if escope == "global":
-        return True
-    if escope.startswith("project:"):
-        return escope == session_scope
-    return False
+def _is_eligible(entry: dict, session_scope: str, tomb_ids: set[str] | None = None) -> bool:
+    return is_entry_eligible(entry, session_scope, tomb_ids=tomb_ids)
 
 
 def _sanitize_display(text: str, max_chars: int) -> str:
@@ -124,8 +104,9 @@ def build_static_manifest(cwd: str = "") -> str:
     cfg = load_redaction_config(ROOT)
     session_scope = stable_project_scope(cwd, cfg) if cwd else "global"
 
-    user_entries = [e for e in _parse_scoped_entries(vault / "USER.md", cfg) if _is_eligible(e, session_scope)]
-    mem_entries = [e for e in _parse_scoped_entries(vault / "MEMORY.md", cfg) if _is_eligible(e, session_scope)]
+    tomb_ids = load_tombstone_ids(vault)
+    user_entries = [e for e in _parse_scoped_entries(vault / "USER.md", cfg) if _is_eligible(e, session_scope, tomb_ids)]
+    mem_entries = [e for e in _parse_scoped_entries(vault / "MEMORY.md", cfg) if _is_eligible(e, session_scope, tomb_ids)]
 
     # Order MEMORY.md: matching project entries first, then newest global entries first
     mem_entries_ordered = list(reversed(mem_entries))

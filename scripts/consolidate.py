@@ -23,7 +23,7 @@ for _p in (str(CODE_ROOT), str(ROOT)):
         sys.path.insert(0, _p)
 
 from antigravity_memory.redactor import infer_scope, is_denied_path, load_redaction_config, scrub_text
-from antigravity_memory.store import MemoryStore, _atomic_write_text
+from antigravity_memory.store import MemoryStore, _AB_META_RE, _atomic_write_text, _parse_iso_age_days
 from scripts.index_transcript import index_one
 
 
@@ -316,6 +316,27 @@ def _vault_hygiene_summary(root_dir: Path, store: MemoryStore) -> dict:
     except Exception:
         pass
 
+    stale_evergreen: list[dict] = []
+    mem_md = root_dir / "vault" / "MEMORY.md"
+    if mem_md.exists():
+        raw_mem = mem_md.read_text(encoding="utf-8", errors="replace")
+        for m in _AB_META_RE.finditer(raw_mem):
+            try:
+                meta = json.loads(m.group(1))
+            except Exception:
+                continue
+            ref_ts = meta.get("last_verified") or meta.get("valid_from")
+            age = _parse_iso_age_days(ref_ts)
+            if age > 30.0:
+                stale_evergreen.append(
+                    {
+                        "id": str(meta.get("id") or ""),
+                        "title": str(meta.get("title") or ""),
+                        "last_verified": ref_ts,
+                        "age_days": round(age, 1),
+                    }
+                )
+
     return {
         "evergreen_by_scope": evergreen_by_scope,
         "session_start_manifest_bytes": manifest_bytes,
@@ -323,6 +344,7 @@ def _vault_hygiene_summary(root_dir: Path, store: MemoryStore) -> dict:
         "oversized_antigravity_chunks": oversized,
         "generic_tool_spam_chunks": generic_spam,
         "mixed_scope_conversations": mixed_convs,
+        "stale_evergreen_unverified_30d": stale_evergreen,
     }
 
 
