@@ -156,6 +156,29 @@ def _seed_benchmark_corpus(root: Path, cache: Path) -> dict[str, str]:
         evergreen=False,
     )
 
+    # Zero-lexical-overlap semantic retrieval entries
+    ids["sem_auto"] = store.add_memory(
+        "Automobile Maintenance Schedule",
+        "Inspect brake pads, belts, and tire tread depth regularly.",
+        scope="global",
+        trust_tier="agent_local",
+        evergreen=True,
+    )["id"]
+    ids["sem_canine"] = store.add_memory(
+        "Canine Companion Care",
+        "Daily walks and balanced kibble keep hounds healthy.",
+        scope="global",
+        trust_tier="agent_local",
+        evergreen=True,
+    )["id"]
+    ids["sem_physician"] = store.add_memory(
+        "Physician Appointment Protocol",
+        "Confirm referral paperwork prior to clinic checkup.",
+        scope="global",
+        trust_tier="agent_local",
+        evergreen=True,
+    )["id"]
+
     # Expired USER.md constraint check
     (root / "vault" / "USER.md").write_text(
         '<!-- ab:meta {"id":"u_active","title":"Active Standing Rule","scope":"global","trust_tier":"user_verified","evergreen":true} -->\n'
@@ -269,6 +292,22 @@ def run_benchmark(no_vectors: bool = False) -> dict[str, Any]:
         ro_leaks = sum(1 for h in h_ro if h["scope"] == "private_ops")
         negative_details.append({"case": "ro_private_ops_excluded", "pass": ro_leaks == 0, "leaks": ro_leaks})
 
+        # Zero-lexical-overlap semantic benchmark section
+        semantic_cases: list[tuple[str, str, str]] = [
+            ("car", ids["sem_auto"], "zero_overlap_car_automobile"),
+            ("dog", ids["sem_canine"], "zero_overlap_dog_canine"),
+            ("doctor", ids["sem_physician"], "zero_overlap_doctor_physician"),
+        ]
+        sem_details: list[dict[str, Any]] = []
+        for q, expected_id, label in semantic_cases:
+            sh = store.search(q, limit=5, mode="facts", include_session_fallback=False)
+            sh_ids = [h["id"] for h in sh]
+            rank = sh_ids.index(expected_id) + 1 if expected_id in sh_ids else 0
+            sem_details.append({"case": label, "query": q, "rank": rank, "hit": 1 <= rank <= 5, "top_id": sh_ids[0] if sh_ids else None})
+        sem_hits = sum(1 for d in sem_details if d["hit"])
+        sem_total = len(sem_details)
+        sem_rate = round(sem_hits / sem_total, 4)
+
         stale_rate = round(stale_hits / 3.0, 4)
         passed = (
             recall_1 >= 0.85
@@ -276,6 +315,7 @@ def run_benchmark(no_vectors: bool = False) -> dict[str, Any]:
             and neg_fp == 0
             and stale_hits == 0
             and ro_leaks == 0
+            and (sem_hits == sem_total if embeddings_active else True)
         )
         return {
             "overall": "PASS" if passed else "FAIL",
@@ -289,8 +329,12 @@ def run_benchmark(no_vectors: bool = False) -> dict[str, Any]:
             "negative_curated_fp": neg_fp,
             "stale_recall_rate": stale_rate,
             "ro_privacy_leaks": ro_leaks,
+            "semantic_zero_overlap_cases": sem_total,
+            "semantic_zero_overlap_hits": sem_hits,
+            "semantic_zero_overlap_rate": sem_rate,
             "positive_details": pos_details,
             "negative_details": negative_details,
+            "semantic_details": sem_details,
         }
 
 
@@ -309,13 +353,16 @@ def main() -> int:
             f"Recall@1={res['recall_at_1']:.2%} "
             f"Recall@5={res['recall_at_5']:.2%} MRR={res['mrr']:.4f} "
             f"NegFP={res['negative_curated_fp']} StaleRate={res['stale_recall_rate']:.2%} "
-            f"RoLeaks={res['ro_privacy_leaks']}"
+            f"RoLeaks={res['ro_privacy_leaks']} "
+            f"SemZeroOverlap={res['semantic_zero_overlap_hits']}/{res['semantic_zero_overlap_cases']}"
         )
         for d in res["positive_details"]:
             mark = "OK" if d["rank"] == 1 else ("TOP5" if 1 <= d["rank"] <= 5 else "MISS")
             print(f"  pos [{mark:4s}] rank={d['rank']} {d['case']}")
         for d in res["negative_details"]:
             print(f"  neg [{'OK' if d['pass'] else 'FAIL':4s}] {d['case']}")
+        for d in res["semantic_details"]:
+            print(f"  sem [{'OK' if d['hit'] else 'MISS':4s}] rank={d['rank']} {d['case']} (q={d['query']!r})")
     return 0 if res["overall"] == "PASS" else 1
 
 

@@ -20,7 +20,7 @@ from antigravity_memory.redactor import (
     load_redaction_config,
     scan_threat_content,
 )
-from antigravity_memory.skill_linter import apply_skill_candidate, propose_skill
+from antigravity_memory.skill_linter import apply_skill_candidate, propose_skill, sha256_text
 from antigravity_memory.store import MemoryStore, _is_cron_or_consolidation, _safe_fts_query
 from scripts.consolidate import _isolated_git_commit
 from scripts.index_transcript import _extract_turns_incremental, _summarize_tool_step, index_one
@@ -832,6 +832,118 @@ def test_v121_atomic_supersession_recovery_and_degraded_duplicates() -> None:
         assert n5["evidence_count"] == 2
 
 
+
+def test_v122_cross_process_retirement_recent_and_legacy_skill_upgrade() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root, cache = _make_isolated_root(Path(td))
+        writer = MemoryStore(root_dir=root, cache_dir=cache)
+
+        m_a = writer.add_memory(
+            "Compute Cap Rule",
+            "Compute cap stage A set to 50 percent.",
+            scope="global",
+            trust_tier="user_verified",
+            evergreen=True,
+        )
+        m_b = writer.add_memory(
+            "Compute Cap Rule",
+            "Compute cap stage B set to 80 percent.",
+            scope="global",
+            trust_tier="user_verified",
+            evergreen=True,
+            supersedes=m_a["id"],
+        )
+
+        w_existing = MemoryStore(root_dir=root, cache_dir=cache)
+        ro_client = MemoryStore(root_dir=root, cache_dir=cache, access_mode="codex-ro")
+
+        c_id = "mem:2026-12-20:crashc65"
+        c_meta = {
+            "id": c_id,
+            "title": "Compute Cap Rule",
+            "source": "agent_brain",
+            "trust_tier": "user_verified",
+            "scope": "global",
+            "valid_from": "2026-12-20T13:00:00+00:00",
+            "last_verified": "2026-12-20T13:00:00+00:00",
+            "valid_to": None,
+            "evergreen": True,
+            "supersedes": m_b["id"],
+        }
+        mem_path = root / "vault" / "MEMORY.md"
+        mem_path.write_text(
+            mem_path.read_text(encoding="utf-8")
+            + f"\n<!-- ab:meta {json.dumps(c_meta, separators=(',', ':'))} -->\n## Compute Cap Rule\n\nCompute cap stage C set to 65 percent.\n",
+            encoding="utf-8",
+        )
+
+        ro_search = ro_client.search("Compute Cap", limit=5, mode="facts", include_session_fallback=False)
+        assert all(h["id"] != m_b["id"] for h in ro_search)
+        ro_recent = ro_client.recent_documents(since_seq=0)
+        assert all(h["id"] != m_b["id"] for h in ro_recent["results"])
+        assert ro_client.get_document(m_b["id"]) is None
+
+        w_search = w_existing.search("Compute Cap", limit=5, mode="facts", include_session_fallback=False)
+        assert [h["id"] for h in w_search] == [c_id]
+        w_recent = w_existing.recent_documents(since_seq=0)
+        w_recent_ids = [h["id"] for h in w_recent["results"]]
+        assert c_id in w_recent_ids and m_b["id"] not in w_recent_ids
+        assert w_existing.get_document(m_b["id"]) is None
+        assert w_existing.get_document(c_id) is not None
+
+        cand_dir = root / "vault" / "candidate-skills"
+        cand_dir.mkdir(parents=True, exist_ok=True)
+        sk_body = (
+            "---\nname: legacy-upgrade\n"
+            "description: Use when testing legacy v1.2 candidate lineage key canonicalization.\n---\n"
+            "# Legacy Upgrade\n\n1. Run check.\n"
+        )
+        cand_path = cand_dir / "legacy-upgrade.json"
+        cand_path.write_text(
+            json.dumps(
+                {
+                    "name": "legacy-upgrade",
+                    "action": "create",
+                    "status": "staged",
+                    "updated_at": "2026-12-20T12:00:00+00:00",
+                    "evidence_lineages": ["Verified in session abc123"],
+                    "evidence_lineage_keys": ["id:abc123"],
+                    "evidence_count": 1,
+                    "verification": "pytest ok",
+                    "negative_trigger": "Not for other stacks",
+                    "base_sha256": None,
+                    "proposed_sha256": sha256_text(sk_body),
+                    "lint_warnings": [],
+                    "content": sk_body,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        res = propose_skill(
+            root_dir=root,
+            action="create",
+            name="legacy-upgrade",
+            evidence="Verified in session abc123",
+            verification="pytest ok",
+            negative_trigger="Not for other stacks",
+            content=sk_body,
+            lineage_id="abc123",
+        )
+        assert res["evidence_count"] == 1
+        stored_cand = json.loads(cand_path.read_text(encoding="utf-8"))
+        assert stored_cand["evidence_lineage_keys"] == ["session:abc123"]
+
+        stored_cand["evidence_lineage_keys"] = ["id:abc123", "session:abc123"]
+        stored_cand["evidence_count"] = 2
+        cand_path.write_text(json.dumps(stored_cand, indent=2), encoding="utf-8")
+        try:
+            apply_skill_candidate(root_dir=root, name="legacy-upgrade", force=False)
+            raise AssertionError("Expected legacy duplicate lineage keys to be rejected")
+        except ValueError:
+            pass
+
+
 def main() -> None:
     tests = [
         test_privacy_manifest_classifier_precision_and_egress,
@@ -841,6 +953,7 @@ def main() -> None:
         test_ranking_stopwords_sticky_scope_tool_extraction_and_telemetry,
         test_v12_eligibility_separation_supersedes_entity_cue_and_skill_lineage,
         test_v121_atomic_supersession_recovery_and_degraded_duplicates,
+        test_v122_cross_process_retirement_recent_and_legacy_skill_upgrade,
     ]
     for fn in tests:
         fn()

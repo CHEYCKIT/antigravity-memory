@@ -227,6 +227,7 @@ class MemoryStore:
         self._embed_error: str | None = None
         self._embed_lock = threading.Lock()
         self._db_lock = threading.Lock()
+        self._last_vault_fp: tuple[tuple[str, int, int, int], ...] = ()
 
         self._ensure_schema()
         if not self.is_codex_ro:
@@ -552,6 +553,34 @@ class MemoryStore:
             finally:
                 conn.close()
 
+    def _vault_fingerprint(self) -> tuple[tuple[str, int, int, int], ...]:
+        """Lightweight inode/mtime/size fingerprint detecting cross-process vault edits."""
+        paths: list[Path] = [
+            self.vault_dir / "USER.md",
+            self.vault_dir / "MEMORY.md",
+            self.tombstones_path,
+        ]
+        episodic_dir = self.vault_dir / "episodic"
+        if episodic_dir.exists():
+            paths.extend(sorted(episodic_dir.glob("*.md")))
+        fp: list[tuple[str, int, int, int]] = []
+        for p in paths:
+            try:
+                st = os.stat(p)
+                rel = str(p.relative_to(self.vault_dir))
+                fp.append((rel, int(st.st_ino), int(st.st_mtime_ns), int(st.st_size)))
+            except OSError:
+                continue
+        return tuple(fp)
+
+    def _ensure_reconciled(self) -> None:
+        """Reconcile interrupted supersessions whenever another process modified vault files."""
+        if self.is_codex_ro or not self.vault_dir.exists():
+            return
+        fp = self._vault_fingerprint()
+        if fp != self._last_vault_fp:
+            self.reconcile_supersessions()
+
     def reconcile_supersessions(self) -> dict[str, int]:
         """Recover interrupted or chained supersessions from canonical Markdown before serving queries."""
         if self.is_codex_ro or not self.vault_dir.exists():
@@ -590,6 +619,7 @@ class MemoryStore:
                 needs_db = True
 
         if not (needs_tomb or needs_md or needs_db):
+            self._last_vault_fp = self._vault_fingerprint()
             return {"tombstones_added": 0, "markdown_stripped": 0, "db_pruned": 0, "db_indexed": 0}
 
         tombstones_added = 0
@@ -710,6 +740,7 @@ class MemoryStore:
                 finally:
                     conn.close()
 
+        self._last_vault_fp = self._vault_fingerprint()
         return {
             "tombstones_added": tombstones_added,
             "markdown_stripped": markdown_stripped,
@@ -1061,6 +1092,7 @@ class MemoryStore:
                 finally:
                     conn.close()
 
+        self._last_vault_fp = self._vault_fingerprint()
         return {
             "total_vault_entries": len(entries),
             "indexed_or_updated": indexed,
@@ -1290,6 +1322,7 @@ class MemoryStore:
                 if len(similar_existing) >= 3:
                     break
 
+        self._last_vault_fp = self._vault_fingerprint()
         out: dict[str, Any] = {
             "id": doc_id,
             "path": rel_path,
@@ -1397,6 +1430,7 @@ class MemoryStore:
                     valid_to=meta.get("valid_to"),
                     evergreen=bool(meta.get("evergreen", row["evergreen"])),
                 )
+                self._last_vault_fp = self._vault_fingerprint()
                 return {
                     "patched": True,
                     "id": doc_id,
@@ -1538,6 +1572,9 @@ class MemoryStore:
         if self.is_codex_ro and scope == "private_ops":
             return {"count": 0, "since_seq": int(since_seq), "next_seq": int(since_seq), "head_seq": int(since_seq), "results": []}
 
+        self._ensure_reconciled()
+        retired_ids = load_retired_ids(self.vault_dir)
+
         clauses = ["seq > ?"]
         params: list[Any] = [int(since_seq)]
         if self.is_codex_ro:
@@ -1550,8 +1587,17 @@ class MemoryStore:
             params.append(source)
 
         lim = max(1, min(limit, 50))
-        params.append(lim)
+        filter_in_python = False
+        if retired_ids:
+            if len(retired_ids) <= 500:
+                ph = ",".join("?" for _ in retired_ids)
+                clauses.append(f"id NOT IN ({ph})")
+                params.extend(sorted(retired_ids))
+            else:
+                filter_in_python = True
         where_sql = " AND ".join(clauses)
+        fetch_lim = min(lim + len(retired_ids), 2000) if filter_in_python else lim
+        params.append(fetch_lim)
         with self._db_lock:
             conn = self._connect()
             try:
@@ -1569,21 +1615,29 @@ class MemoryStore:
             finally:
                 conn.close()
 
-        items = [
-            {
-                "seq": int(r["seq"]),
-                "id": r["id"],
-                "title": r["title"],
-                "source": r["source"],
-                "trust_tier": r["trust_tier"],
-                "scope": r["scope"],
-                "date": (r["valid_from"] or "")[:10],
-                "evergreen": bool(r["evergreen"]),
-                "snippet": (r["snippet"] or "").strip(),
-            }
-            for r in rows
-        ]
-        last_seq = items[-1]["seq"] if items else int(since_seq)
+        items: list[dict[str, Any]] = []
+        last_seq = int(since_seq)
+        for r in rows:
+            last_seq = int(r["seq"])
+            if filter_in_python and r["id"] in retired_ids:
+                continue
+            items.append(
+                {
+                    "seq": int(r["seq"]),
+                    "id": r["id"],
+                    "title": r["title"],
+                    "source": r["source"],
+                    "trust_tier": r["trust_tier"],
+                    "scope": r["scope"],
+                    "date": (r["valid_from"] or "")[:10],
+                    "evergreen": bool(r["evergreen"]),
+                    "snippet": (r["snippet"] or "").strip(),
+                }
+            )
+            if len(items) >= lim:
+                break
+        if not filter_in_python:
+            last_seq = items[-1]["seq"] if items else int(since_seq)
         return {
             "count": len(items),
             "since_seq": int(since_seq),
@@ -1636,6 +1690,7 @@ class MemoryStore:
                 finally:
                     conn.close()
 
+        self._last_vault_fp = self._vault_fingerprint()
         return {"revoked": True, "id": doc_id, "content_hash": chash}
 
     def search_hermes_sessions(
@@ -1800,6 +1855,8 @@ class MemoryStore:
             validate_scope(scope)
         if self.is_codex_ro and scope == "private_ops":
             return []
+
+        self._ensure_reconciled()
 
         if source is not None:
             allowed_sources: tuple[str, ...] | None = (source,)
@@ -2024,7 +2081,7 @@ class MemoryStore:
         if _diag is not None:
             _diag["vec_active"] = bool(q_vec_bytes is not None and self._vec_enabled and len(vec_ranks) > 0)
 
-        retired_ids = load_retired_ids(self.vault_dir) if self.is_codex_ro else set()
+        retired_ids = load_retired_ids(self.vault_dir)
         scored: list[dict[str, Any]] = []
         for doc in docs:
             if retired_ids and doc["id"] in retired_ids:
@@ -2113,6 +2170,7 @@ class MemoryStore:
     ) -> list[dict[str, Any]]:
         """Dedicated historical transcript & Hermes session search with lineage dedup and cron demotion."""
         t0 = time.monotonic()
+        self._ensure_reconciled()
         if conversation_id:
             prefix = f"agy:{conversation_id[:12]}:%"
             with self._db_lock:
@@ -2170,6 +2228,7 @@ class MemoryStore:
     ) -> dict[str, Any]:
         """Build a compact, scope-safe context brief for /swarm or subagent worker assignments."""
         t0 = time.monotonic()
+        self._ensure_reconciled()
         resolved_scope = scope or stable_project_scope(cwd, self.redaction_cfg)
         allow_private = (resolved_scope == "private_ops") and (audience != "codex") and (not self.is_codex_ro)
 
@@ -2240,6 +2299,7 @@ class MemoryStore:
         }
 
     def get_document(self, doc_id: str, offset: int = 0, max_bytes: int = 6000) -> dict[str, Any] | None:
+        self._ensure_reconciled()
         max_b = max(256, min(int(max_bytes), 20000))
         start = max(0, int(offset))
 
@@ -2251,7 +2311,9 @@ class MemoryStore:
             finally:
                 conn.close()
         if row:
-            if self.is_codex_ro and (row["scope"] == "private_ops" or row["id"] in load_retired_ids(self.vault_dir)):
+            if row["id"] in load_retired_ids(self.vault_dir):
+                return None
+            if self.is_codex_ro and row["scope"] == "private_ops":
                 return None
             out = dict(row)
             full_body = out.get("body") or ""

@@ -187,6 +187,25 @@ def _resolve_lineage_key(evidence: str, lineage_id: str | None = None) -> str:
     return _parse_structured_lineage(evidence or "") or "unattributed"
 
 
+def _canonicalize_lineage_keys(raw_keys: list[Any] | None, fallback_lineages: list[Any] | None = None) -> list[str]:
+    """Normalize and deduplicate persisted lineage keys (including legacy v1.2 id:<x> entries)."""
+    out: list[str] = []
+    if isinstance(raw_keys, list):
+        for item in raw_keys:
+            s = str(item or "").strip()
+            if not s:
+                continue
+            canon = "unattributed" if s.lower() == "unattributed" else _resolve_lineage_key("", lineage_id=s)
+            if canon not in out:
+                out.append(canon)
+    elif isinstance(fallback_lineages, list):
+        for ev_item in fallback_lineages:
+            canon = _resolve_lineage_key(str(ev_item))
+            if canon not in out:
+                out.append(canon)
+    return out
+
+
 def propose_skill(
     root_dir: Path,
     action: str,
@@ -261,13 +280,10 @@ def propose_skill(
                     and prev.get("proposed_sha256") == lint["sha256"]
                 ):
                     prior_lineages = list(prev.get("evidence_lineages") or [])
-                    if isinstance(prev.get("evidence_lineage_keys"), list):
-                        prior_keys = [str(k) for k in prev["evidence_lineage_keys"] if k]
-                    else:
-                        for ev_item in prior_lineages:
-                            k = _resolve_lineage_key(str(ev_item))
-                            if k not in prior_keys:
-                                prior_keys.append(k)
+                    prior_keys = _canonicalize_lineage_keys(
+                        prev.get("evidence_lineage_keys"),
+                        prev.get("evidence_lineages"),
+                    )
             except Exception:
                 pass
         clean_ev = scrub_text(evidence).strip()
@@ -324,7 +340,12 @@ def apply_skill_candidate(root_dir: Path, name: str, force: bool = False) -> dic
         if rec.get("proposed_sha256") and sha256_text(proposed_content) != rec.get("proposed_sha256"):
             raise ValueError(f"Candidate {name!r} content hash mismatch; re-propose cleanly")
 
-        evidence_count = int(rec.get("evidence_count") or 0)
+        if isinstance(rec.get("evidence_lineage_keys"), list) or isinstance(rec.get("evidence_lineages"), list):
+            evidence_count = len(
+                _canonicalize_lineage_keys(rec.get("evidence_lineage_keys"), rec.get("evidence_lineages"))
+            )
+        else:
+            evidence_count = int(rec.get("evidence_count") or 0)
         if action == "create" and not force:
             if evidence_count < 2:
                 raise ValueError(

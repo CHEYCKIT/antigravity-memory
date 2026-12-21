@@ -180,11 +180,11 @@ Run the isolated temporary-directory regression suite (tests privacy isolation, 
 .venv/bin/python scripts/eval_retrieval.py --no-vectors
 ```
 
-### Retrieval Benchmark Scorecard (`v1.1` vs `v1.2.1`)
+### Retrieval Benchmark Scorecard (`v1.1` vs `v1.2.2`)
 
 `scripts/eval_retrieval.py` reports `retrieval_mode` (`hybrid` or `fts_only`), `sqlite_vec_loaded`, and `embeddings_active` explicitly so degraded runs cannot masquerade as full hybrid passes.
 
-| Metric | v1.1 | v1.2.1 |
+| Metric | v1.1 | v1.2.2 |
 | :--- | :---: | :---: |
 | Recall@1 | 100% | 100% |
 | Recall@5 | 100% | 100% |
@@ -193,6 +193,7 @@ Run the isolated temporary-directory regression suite (tests privacy isolation, 
 | Stale recall rate | 33.33% | 0% |
 | Read-only privacy leaks | 0 | 0 |
 | Negative cases passed | 4/7 | 7/7 |
+| Zero-overlap semantic recall (`car`/`dog`/`doctor`) | — | 3/3 hybrid, 0/3 FTS-only |
 
 Run manual consolidation dry-run, legacy rechunking, or commit:
 
