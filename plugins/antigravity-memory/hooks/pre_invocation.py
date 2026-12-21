@@ -21,7 +21,7 @@ for _p in (str(CODE_ROOT), str(ROOT)):
 from antigravity_memory.redactor import (
     is_entry_eligible,
     load_redaction_config,
-    load_tombstone_ids,
+    load_retired_ids,
     stable_project_scope,
 )
 
@@ -107,7 +107,7 @@ def _match_scoped_entities(user_input: str, cwd: str) -> list[tuple[str, str]]:
         return []
     cfg = load_redaction_config(ROOT)
     session_scope = stable_project_scope(cwd, cfg) if cwd else "global"
-    tomb_ids = load_tombstone_ids(vault)
+    tomb_ids = load_retired_ids(vault)
     text = mem_md.read_text(encoding="utf-8", errors="replace")
 
     matches: list[tuple[str, str]] = []

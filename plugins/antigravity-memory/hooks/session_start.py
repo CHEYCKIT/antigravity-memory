@@ -22,7 +22,7 @@ from antigravity_memory.redactor import (
     infer_scope,
     is_entry_eligible,
     load_redaction_config,
-    load_tombstone_ids,
+    load_retired_ids,
     scan_threat_content,
     stable_project_scope,
 )
@@ -104,7 +104,7 @@ def build_static_manifest(cwd: str = "") -> str:
     cfg = load_redaction_config(ROOT)
     session_scope = stable_project_scope(cwd, cfg) if cwd else "global"
 
-    tomb_ids = load_tombstone_ids(vault)
+    tomb_ids = load_retired_ids(vault)
     user_entries = [e for e in _parse_scoped_entries(vault / "USER.md", cfg) if _is_eligible(e, session_scope, tomb_ids)]
     mem_entries = [e for e in _parse_scoped_entries(vault / "MEMORY.md", cfg) if _is_eligible(e, session_scope, tomb_ids)]
 

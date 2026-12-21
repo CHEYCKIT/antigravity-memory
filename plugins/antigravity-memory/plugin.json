@@ -1,6 +1,6 @@
 {
   "name": "antigravity-memory",
   "displayName": "Antigravity Memory (Hybrid Vault, Recall & Skill Learning)",
-  "version": "1.0.0",
+  "version": "1.2.1",
   "description": "Local-first hybrid Markdown + SQLite FTS5 + sqlite-vec memory, bounded transcript indexing, privacy scopes, and linted autonomous skill graduation for Google Antigravity."
 }

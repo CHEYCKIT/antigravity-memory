@@ -20,7 +20,7 @@ Most agent memory setups fail in one of two ways: either they dump huge static f
 | **Hybrid Local Search (FTS5 + `sqlite-vec` RRF)** | Combines stopword-filtered keyword precision (SQLite BM25) with exact local vector scoring (`minishlab/potion-retrieval-32M`, `RRF_K=20`, gentle `1.03x` `user_verified` tie-breaker, `VEC_MAX_L2=1.22` noise cutoff, 100% offline after first install)—fast, accurate recall with **$0 embedding API cost**. |
 | **Cache-Safe Static `SessionStart` Manifest** | Injects a deterministic, scope-filtered `<= 2.6 KB` index of your standing preferences (`vault/USER.md`) and evergreen topic headings (`vault/MEMORY.md`). Your prompt cache stays warm and agents fetch full details on demand via `memory_get`. |
 | **Non-Blocking `< 50 ms` Transcript Indexing** | The `Stop` hook spawns a detached, lock-serialized indexer that incrementally reads new turns by byte offset into bounded `<= 3.5 KB` chunks—never delaying your replies and never truncating long responses. |
-| **Contradiction & Freshness Controls** | First-class `supersedes=<doc_id>` atomically retires replaced memories, evergreen writes warn on `similar_existing`, `last_verified` stays distinct from `updated_at`, and shared eligibility enforces expiration, tombstones, and scopes across search, `SessionStart`, `PreInvocation`, and `context_pack`. |
+| **Contradiction & Freshness Controls** | First-class `supersedes=<doc_id>` performs atomic Markdown-backed replacement with chained startup crash recovery (`A -> B -> C`), ID-only retirement (separate from permanent hash-blocking `memory_revoke`), channel-aware `similar_existing` duplicate warnings (hybrid + FTS-only), `last_verified` separate from `updated_at`, and shared eligibility across search, `SessionStart`, `PreInvocation`, and `context_pack`. |
 | **Zero-Nag Active Learning** | Instead of burning tens of thousands of tokens on per-turn background LLM reviewers, the foreground agent stages verified facts (`memory_propose`) and skill improvements (`skill_propose`) while concrete proof is already in context. |
 | **Linted Autonomous Skill Graduation** | Repeated verified workflows (`>= 2` independent sessions, or an explicit user correction) can patch existing `SKILL.md` files or graduate new skills automatically—guarded by YAML/size linting, differential secret & prompt-injection scanning, and `base_sha256` optimistic locking. |
 | **Defense-in-Depth Privacy & Scopes** | Automatically scrubs API keys, PEM keys, Bearer tokens, and `.env` secrets; scans for prompt injections and invisible Unicode overrides; isolates `private_ops` (sticky across entire conversations and retroactive on re-index), `project:<repo>`, and `global` scopes; and enforces read-only (`ro`) mode for external or cross-vendor clients. |
@@ -177,7 +177,22 @@ Run the isolated temporary-directory regression suite (tests privacy isolation, 
 ```bash
 .venv/bin/python scripts/test_memory.py
 .venv/bin/python scripts/eval_retrieval.py
+.venv/bin/python scripts/eval_retrieval.py --no-vectors
 ```
+
+### Retrieval Benchmark Scorecard (`v1.1` vs `v1.2.1`)
+
+`scripts/eval_retrieval.py` reports `retrieval_mode` (`hybrid` or `fts_only`), `sqlite_vec_loaded`, and `embeddings_active` explicitly so degraded runs cannot masquerade as full hybrid passes.
+
+| Metric | v1.1 | v1.2.1 |
+| :--- | :---: | :---: |
+| Recall@1 | 100% | 100% |
+| Recall@5 | 100% | 100% |
+| MRR | 1.000 | 1.000 |
+| Negative-test false positives | 3 | 0 |
+| Stale recall rate | 33.33% | 0% |
+| Read-only privacy leaks | 0 | 0 |
+| Negative cases passed | 4/7 | 7/7 |
 
 Run manual consolidation dry-run, legacy rechunking, or commit:
 

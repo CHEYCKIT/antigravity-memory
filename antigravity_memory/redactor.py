@@ -237,6 +237,9 @@ def is_expired(valid_to: str | None) -> bool:
         return False
 
 
+_AB_META_LINE_RE = re.compile(r"^<!--\s*ab:meta\s+(\{.*?\})\s*-->\s*$", re.MULTILINE)
+
+
 def load_tombstone_ids(vault_dir: Path) -> set[str]:
     """Load revoked document IDs from vault/tombstones.jsonl safely."""
     tpath = vault_dir / "tombstones.jsonl"
@@ -256,6 +259,31 @@ def load_tombstone_ids(vault_dir: Path) -> set[str]:
                 ids.add(str(obj["id"]))
     except OSError:
         return ids
+    return ids
+
+
+def load_retired_ids(vault_dir: Path) -> set[str]:
+    """Load retired document IDs from tombstones.jsonl and active ab:meta supersedes links."""
+    ids = load_tombstone_ids(vault_dir)
+    md_paths: list[Path] = [vault_dir / "USER.md", vault_dir / "MEMORY.md"]
+    episodic_dir = vault_dir / "episodic"
+    if episodic_dir.exists():
+        md_paths.extend(sorted(episodic_dir.glob("*.md")))
+    for md_path in md_paths:
+        if not md_path.exists():
+            continue
+        try:
+            text = md_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for m in _AB_META_LINE_RE.finditer(text):
+            try:
+                obj = json.loads(m.group(1))
+            except Exception:
+                continue
+            sup = obj.get("supersedes")
+            if sup and str(sup).strip():
+                ids.add(str(sup).strip())
     return ids
 
 

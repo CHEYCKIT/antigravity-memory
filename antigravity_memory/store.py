@@ -27,6 +27,7 @@ from .redactor import (
     is_entry_eligible,
     is_expired,
     load_redaction_config,
+    load_retired_ids,
     scan_threat_content,
     scrub_text,
     stable_project_scope,
@@ -228,6 +229,8 @@ class MemoryStore:
         self._db_lock = threading.Lock()
 
         self._ensure_schema()
+        if not self.is_codex_ro:
+            self.reconcile_supersessions()
 
     @property
     def is_codex_ro(self) -> bool:
@@ -367,6 +370,46 @@ class MemoryStore:
             self._embed_error = str(exc)
             return None
 
+    @staticmethod
+    def _strip_markdown_block(raw: str, doc_id: str) -> tuple[str, bool]:
+        matches = list(_AB_META_RE.finditer(raw))
+        for idx, m in enumerate(matches):
+            try:
+                meta = json.loads(m.group(1))
+            except Exception:
+                continue
+            if meta.get("id") == doc_id:
+                start = m.start()
+                end = matches[idx + 1].start() if idx + 1 < len(matches) else len(raw)
+                return raw[:start] + raw[end:], True
+        return raw, False
+
+    def _append_tombstone_entries(self, records: list[dict[str, Any]]) -> None:
+        if not records:
+            return
+        self.tombstones_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.tombstones_path.open("a", encoding="utf-8") as f:
+            for rec in records:
+                f.write(json.dumps(rec) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+
+    def _scan_vault_entries(self) -> list[dict[str, Any]]:
+        if not self.vault_dir.exists():
+            return []
+        entries: list[dict[str, Any]] = []
+        for md_path in sorted(self.vault_dir.rglob("*.md")):
+            if is_denied_path(str(md_path), self.redaction_cfg):
+                continue
+            try:
+                rel_parts = md_path.relative_to(self.vault_dir).parts
+            except Exception:
+                rel_parts = ()
+            if rel_parts and rel_parts[0] in _VAULT_EXCLUDED_DIRS:
+                continue
+            entries.extend(self.parse_markdown_file(md_path))
+        return entries
+
     def load_tombstones(self) -> tuple[set[str], set[str], list[dict[str, Any]]]:
         ids: set[str] = set()
         hashes: set[str] = set()
@@ -383,7 +426,11 @@ class MemoryStore:
                 continue
             if obj.get("id"):
                 ids.add(str(obj["id"]))
-            if obj.get("content_hash"):
+            kind = str(obj.get("kind") or "").strip().lower()
+            is_superseded = kind == "superseded" or (
+                not kind and str(obj.get("reason") or "").startswith("Superseded by ")
+            )
+            if obj.get("content_hash") and not is_superseded:
                 hashes.add(str(obj["content_hash"]))
             rows.append(obj)
         return ids, hashes, rows
@@ -403,6 +450,272 @@ class MemoryStore:
         if self._vec_enabled:
             conn.execute("DELETE FROM documents_vec WHERE rowid = ?", (seq,))
         conn.execute("DELETE FROM documents WHERE seq = ?", (seq,))
+
+    def _upsert_doc_in_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        doc_id: str,
+        path: str,
+        clean_title: str,
+        clean_body: str,
+        chash: str,
+        source: str,
+        trust_tier: str,
+        scope: str,
+        v_from: str,
+        valid_to: str | None,
+        ingested_at: str,
+        evergreen: bool,
+        vec_bytes: bytes | None,
+    ) -> None:
+        self._delete_doc_rows(conn, doc_id)
+        cur = conn.execute(
+            """
+            INSERT INTO documents(id, path, title, source, trust_tier, scope, valid_from, valid_to, ingested_at, content_hash, body, evergreen)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                doc_id,
+                path,
+                clean_title,
+                source,
+                trust_tier,
+                scope,
+                v_from,
+                valid_to,
+                ingested_at,
+                chash,
+                clean_body,
+                1 if evergreen else 0,
+            ),
+        )
+        seq = cur.lastrowid
+        conn.execute(
+            "INSERT INTO documents_fts(rowid, title, body, source, scope) VALUES (?, ?, ?, ?, ?)",
+            (seq, clean_title, clean_body, source, scope),
+        )
+        if vec_bytes is not None and self._vec_enabled:
+            conn.execute(
+                "INSERT INTO documents_vec(rowid, embedding) VALUES (?, ?)",
+                (seq, vec_bytes),
+            )
+
+    def _index_memory_tx(
+        self,
+        *,
+        doc_id: str,
+        path: str,
+        clean_title: str,
+        clean_body: str,
+        chash: str,
+        source: str,
+        trust_tier: str,
+        scope: str,
+        v_from: str,
+        valid_to: str | None,
+        evergreen: bool,
+        vec_bytes: bytes | None,
+        supersedes_id: str | None = None,
+    ) -> bool:
+        """Atomically upsert the new memory and delete the superseded memory in one SQLite transaction."""
+        ingested_at = _utc_now_iso()
+        with self._db_lock:
+            conn = self._connect()
+            try:
+                self._upsert_doc_in_conn(
+                    conn,
+                    doc_id=doc_id,
+                    path=path,
+                    clean_title=clean_title,
+                    clean_body=clean_body,
+                    chash=chash,
+                    source=source,
+                    trust_tier=trust_tier,
+                    scope=scope,
+                    v_from=v_from,
+                    valid_to=valid_to,
+                    ingested_at=ingested_at,
+                    evergreen=evergreen,
+                    vec_bytes=vec_bytes,
+                )
+                if supersedes_id:
+                    self._delete_doc_rows(conn, supersedes_id)
+                conn.commit()
+                return True
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
+
+    def reconcile_supersessions(self) -> dict[str, int]:
+        """Recover interrupted or chained supersessions from canonical Markdown before serving queries."""
+        if self.is_codex_ro or not self.vault_dir.exists():
+            return {"tombstones_added": 0, "markdown_stripped": 0, "db_pruned": 0, "db_indexed": 0}
+
+        tomb_ids, tomb_hashes, _ = self.load_tombstones()
+        entries = self._scan_vault_entries()
+        inferred: dict[str, str] = {}
+        for ent in entries:
+            sup = ent.get("supersedes")
+            if sup and str(sup).strip():
+                inferred[str(sup).strip()] = ent["id"]
+        all_retired = tomb_ids | set(inferred.keys())
+
+        needs_tomb = any(tid not in tomb_ids for tid in inferred)
+        needs_md = any(
+            ent["id"] in all_retired and "archives/" not in str(ent.get("path") or "")
+            for ent in entries
+        )
+        needs_db = False
+        active_superseding = [
+            ent for ent in entries if ent.get("supersedes") and ent["id"] not in all_retired
+        ]
+        if all_retired or active_superseding:
+            with self._db_lock:
+                conn = self._connect()
+                try:
+                    existing_ids = {
+                        r["id"] for r in conn.execute("SELECT id FROM documents").fetchall()
+                    }
+                finally:
+                    conn.close()
+            if any(rid in existing_ids for rid in all_retired):
+                needs_db = True
+            if any(ent["id"] not in existing_ids for ent in active_superseding):
+                needs_db = True
+
+        if not (needs_tomb or needs_md or needs_db):
+            return {"tombstones_added": 0, "markdown_stripped": 0, "db_pruned": 0, "db_indexed": 0}
+
+        tombstones_added = 0
+        markdown_stripped = 0
+        db_pruned = 0
+        db_indexed = 0
+
+        with self.vault_lock():
+            fresh_tomb_ids, fresh_tomb_hashes, _ = self.load_tombstones()
+            fresh_entries = self._scan_vault_entries()
+            inferred = {}
+            for ent in fresh_entries:
+                sup = ent.get("supersedes")
+                if sup and str(sup).strip():
+                    inferred[str(sup).strip()] = ent["id"]
+            all_retired = fresh_tomb_ids | set(inferred.keys())
+
+            now_iso = _utc_now_iso()
+            new_tombs: list[dict[str, Any]] = []
+            for tid in sorted(inferred):
+                if tid in fresh_tomb_ids:
+                    continue
+                new_tombs.append(
+                    {
+                        "id": tid,
+                        "kind": "superseded",
+                        "content_hash": None,
+                        "superseded_by": inferred[tid],
+                        "revoked_at": now_iso,
+                        "reason": f"Superseded by {inferred[tid]} (reconciled)",
+                    }
+                )
+            if new_tombs:
+                self._append_tombstone_entries(new_tombs)
+                tombstones_added = len(new_tombs)
+
+            by_path: dict[str, list[str]] = {}
+            for ent in fresh_entries:
+                rel_path = str(ent.get("path") or "")
+                if ent["id"] in all_retired and rel_path and "archives/" not in rel_path:
+                    by_path.setdefault(rel_path, []).append(ent["id"])
+            for rel_path, ids_to_strip in by_path.items():
+                md_path = self.root_dir / rel_path
+                if not md_path.exists():
+                    continue
+                raw = md_path.read_text(encoding="utf-8", errors="replace")
+                updated = raw
+                changed = False
+                for did in ids_to_strip:
+                    updated, removed = self._strip_markdown_block(updated, did)
+                    if removed:
+                        markdown_stripped += 1
+                        changed = True
+                if changed:
+                    _atomic_write_text(md_path, updated)
+
+            with self._db_lock:
+                conn = self._connect()
+                try:
+                    existing_ids = {
+                        r["id"] for r in conn.execute("SELECT id FROM documents").fetchall()
+                    }
+                finally:
+                    conn.close()
+
+            to_index: list[dict[str, Any]] = []
+            to_embed: list[str] = []
+            for ent in fresh_entries:
+                if not ent.get("supersedes") or ent["id"] in all_retired:
+                    continue
+                if ent["id"] in existing_ids:
+                    continue
+                clean_title = scrub_text(ent["title"]).strip() or ent["id"]
+                clean_body = scrub_text(ent["body"]).strip()
+                if not clean_body:
+                    continue
+                chash = _content_hash(f"{clean_title}\n{clean_body}")
+                if chash in fresh_tomb_hashes:
+                    continue
+                ent_copy = dict(ent)
+                ent_copy["clean_title"] = clean_title
+                ent_copy["clean_body"] = clean_body
+                ent_copy["chash"] = chash
+                to_index.append(ent_copy)
+                to_embed.append(f"{clean_title}\n{clean_body[:4000]}")
+
+            vecs: list[bytes] | None = None
+            if to_index and self._vec_enabled:
+                vecs = self._embed_texts(to_embed)
+
+            with self._db_lock:
+                conn = self._connect()
+                try:
+                    for rid in all_retired:
+                        if rid in existing_ids:
+                            self._delete_doc_rows(conn, rid)
+                            db_pruned += 1
+                    for idx, ent in enumerate(to_index):
+                        vec_b = vecs[idx] if (vecs is not None and idx < len(vecs) and self._vec_enabled) else None
+                        self._upsert_doc_in_conn(
+                            conn,
+                            doc_id=ent["id"],
+                            path=ent["path"],
+                            clean_title=ent["clean_title"],
+                            clean_body=ent["clean_body"],
+                            chash=ent["chash"],
+                            source=ent["source"],
+                            trust_tier=ent["trust_tier"],
+                            scope=ent["scope"],
+                            v_from=ent.get("valid_from") or now_iso,
+                            valid_to=ent.get("valid_to"),
+                            ingested_at=now_iso,
+                            evergreen=bool(ent.get("evergreen")),
+                            vec_bytes=vec_b,
+                        )
+                        db_indexed += 1
+                    conn.commit()
+                finally:
+                    conn.close()
+
+        return {
+            "tombstones_added": tombstones_added,
+            "markdown_stripped": markdown_stripped,
+            "db_pruned": db_pruned,
+            "db_indexed": db_indexed,
+        }
 
     def upsert_document(
         self,
@@ -473,39 +786,22 @@ class MemoryStore:
                     and (not (compute_vec and self._vec_enabled) or has_vec or vec_bytes is None)
                 ):
                     return True
-                if existing:
-                    self._delete_doc_rows(conn, doc_id)
-
-                cur = conn.execute(
-                    """
-                    INSERT INTO documents(id, path, title, source, trust_tier, scope, valid_from, valid_to, ingested_at, content_hash, body, evergreen)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        doc_id,
-                        path,
-                        clean_title,
-                        source,
-                        trust_tier,
-                        scope,
-                        v_from,
-                        valid_to,
-                        ingested_at,
-                        chash,
-                        clean_body,
-                        1 if evergreen else 0,
-                    ),
+                self._upsert_doc_in_conn(
+                    conn,
+                    doc_id=doc_id,
+                    path=path,
+                    clean_title=clean_title,
+                    clean_body=clean_body,
+                    chash=chash,
+                    source=source,
+                    trust_tier=trust_tier,
+                    scope=scope,
+                    v_from=v_from,
+                    valid_to=valid_to,
+                    ingested_at=ingested_at,
+                    evergreen=evergreen,
+                    vec_bytes=vec_bytes,
                 )
-                seq = cur.lastrowid
-                conn.execute(
-                    "INSERT INTO documents_fts(rowid, title, body, source, scope) VALUES (?, ?, ?, ?, ?)",
-                    (seq, clean_title, clean_body, source, scope),
-                )
-                if vec_bytes is not None and self._vec_enabled:
-                    conn.execute(
-                        "INSERT INTO documents_vec(rowid, embedding) VALUES (?, ?)",
-                        (seq, vec_bytes),
-                    )
                 conn.commit()
                 return True
             finally:
@@ -545,6 +841,7 @@ class MemoryStore:
                         "valid_from": meta.get("valid_from"),
                         "valid_to": meta.get("valid_to"),
                         "evergreen": bool(meta.get("evergreen", default_evergreen)),
+                        "supersedes": (str(meta.get("supersedes")).strip() or None) if meta.get("supersedes") else None,
                     }
                 )
             return entries
@@ -573,6 +870,7 @@ class MemoryStore:
                     "valid_from": None,
                     "valid_to": None,
                     "evergreen": default_evergreen,
+                    "supersedes": None,
                 }
             ]
 
@@ -595,6 +893,7 @@ class MemoryStore:
                     "valid_from": None,
                     "valid_to": None,
                     "evergreen": default_evergreen,
+                    "supersedes": None,
                 }
             )
         return entries
@@ -615,18 +914,10 @@ class MemoryStore:
                 "degraded_missing_vault": 1,
             }
 
+        if not self.is_codex_ro:
+            self.reconcile_supersessions()
         tomb_ids, tomb_hashes, _ = self.load_tombstones()
-        entries: list[dict[str, Any]] = []
-        for md_path in sorted(self.vault_dir.rglob("*.md")):
-            if is_denied_path(str(md_path), self.redaction_cfg):
-                continue
-            try:
-                rel_parts = md_path.relative_to(self.vault_dir).parts
-            except Exception:
-                rel_parts = ()
-            if rel_parts and rel_parts[0] in _VAULT_EXCLUDED_DIRS:
-                continue
-            entries.extend(self.parse_markdown_file(md_path))
+        entries = self._scan_vault_entries()
 
         # Batch-embed new/changed entries once for speed
         texts_to_embed: list[str] = []
@@ -805,24 +1096,11 @@ class MemoryStore:
             raise ValueError("Both title and content must be non-empty after redaction")
 
         supersedes_id = (supersedes or "").strip() or None
-        if supersedes_id:
-            with self._db_lock:
-                conn = self._connect()
-                try:
-                    target_row = conn.execute(
-                        "SELECT id, path, source FROM documents WHERE id = ?",
-                        (supersedes_id,),
-                    ).fetchone()
-                finally:
-                    conn.close()
-            if not target_row:
-                raise ValueError(f"Cannot supersede missing document: {supersedes_id}")
-            if "archives/" in str(target_row["path"]) or target_row["source"] == "antigravity":
-                raise ValueError(f"Cannot supersede immutable/archive document: {supersedes_id}")
-
         now_iso = _utc_now_iso()
         date_str = now_iso[:10]
         doc_id = f"mem:{date_str}:{uuid.uuid4().hex[:8]}"
+        body_text = f"## {clean_title}\n\n{clean_content}"
+        chash = _content_hash(f"{clean_title}\n{body_text}")
         meta: dict[str, Any] = {
             "id": doc_id,
             "title": clean_title,
@@ -844,45 +1122,173 @@ class MemoryStore:
             episodic_dir.mkdir(parents=True, exist_ok=True)
             target = episodic_dir / f"{date_str}.md"
 
-        block = f"\n<!-- ab:meta {json.dumps(meta, separators=(',', ':'))} -->\n## {clean_title}\n\n{clean_content}\n"
+        block = f"\n<!-- ab:meta {json.dumps(meta, separators=(',', ':'))} -->\n{body_text}\n"
         rel_path = str(target.relative_to(self.root_dir))
-        with self.vault_lock():
-            existing_txt = target.read_text(encoding="utf-8", errors="replace") if target.exists() else ""
-            if not existing_txt:
-                header = "# Evergreen Memory\n" if evergreen else f"# Episodic Log ({date_str})\n"
-                existing_txt = header
-            _atomic_write_text(target, existing_txt + block)
-            ok = self.upsert_document(
-                doc_id=doc_id,
-                path=rel_path,
-                title=clean_title,
-                body=f"## {clean_title}\n\n{clean_content}",
-                source="agent_brain",
-                trust_tier=trust_tier,
-                scope=scope,
-                valid_from=now_iso,
-                valid_to=valid_to,
-                evergreen=evergreen,
-            )
 
-        if supersedes_id:
-            self.revoke_memory(supersedes_id, reason=f"Superseded by {doc_id}")
+        vec_bytes: bytes | None = None
+        if self._vec_enabled:
+            vecs = self._embed_texts([f"{clean_title}\n{body_text[:4000]}"])
+            if vecs:
+                vec_bytes = vecs[0]
+
+        with self.vault_lock():
+            tomb_ids, tomb_hashes, _ = self.load_tombstones()
+            if doc_id in tomb_ids or chash in tomb_hashes:
+                if supersedes_id:
+                    raise ValueError(
+                        f"Cannot supersede {supersedes_id}: replacement content matches a permanently revoked tombstone"
+                    )
+                return {
+                    "id": doc_id,
+                    "path": rel_path,
+                    "indexed": False,
+                    "scope": scope,
+                    "trust_tier": trust_tier,
+                    "last_verified": now_iso,
+                    "similar_existing": [],
+                }
+
+            old_rel_path: str | None = None
+            old_md_path: Path | None = None
+            if supersedes_id:
+                with self._db_lock:
+                    conn = self._connect()
+                    try:
+                        target_row = conn.execute(
+                            "SELECT id, path, source FROM documents WHERE id = ?",
+                            (supersedes_id,),
+                        ).fetchone()
+                    finally:
+                        conn.close()
+                if not target_row or supersedes_id in tomb_ids:
+                    raise ValueError(f"Cannot supersede missing or retired document: {supersedes_id}")
+                if "archives/" in str(target_row["path"]) or target_row["source"] == "antigravity":
+                    raise ValueError(f"Cannot supersede immutable/archive document: {supersedes_id}")
+                old_rel_path = str(target_row["path"])
+                old_md_path = self.root_dir / old_rel_path
+                if old_md_path.exists() and "archives/" not in old_rel_path:
+                    for old_ent in self.parse_markdown_file(old_md_path):
+                        if old_ent["id"] == supersedes_id and old_ent.get("supersedes"):
+                            prev_sup = str(old_ent["supersedes"]).strip()
+                            if prev_sup and prev_sup not in tomb_ids:
+                                self._append_tombstone_entries(
+                                    [
+                                        {
+                                            "id": prev_sup,
+                                            "kind": "superseded",
+                                            "content_hash": None,
+                                            "superseded_by": supersedes_id,
+                                            "revoked_at": now_iso,
+                                            "reason": f"Superseded by {supersedes_id} (chained)",
+                                        }
+                                    ]
+                                )
+                                tomb_ids.add(prev_sup)
+                            break
+
+            target_existed = target.exists()
+            orig_target_text = target.read_text(encoding="utf-8", errors="replace") if target_existed else ""
+            base_text = orig_target_text
+            if not base_text:
+                base_text = "# Evergreen Memory\n" if evergreen else f"# Episodic Log ({date_str})\n"
+            if supersedes_id and old_md_path is not None and old_md_path == target:
+                stripped_text, _ = self._strip_markdown_block(base_text, supersedes_id)
+                new_target_text = stripped_text + block
+            else:
+                new_target_text = base_text + block
+
+            _atomic_write_text(target, new_target_text)
+            try:
+                ok = self._index_memory_tx(
+                    doc_id=doc_id,
+                    path=rel_path,
+                    clean_title=clean_title,
+                    clean_body=body_text,
+                    chash=chash,
+                    source="agent_brain",
+                    trust_tier=trust_tier,
+                    scope=scope,
+                    v_from=now_iso,
+                    valid_to=valid_to,
+                    evergreen=evergreen,
+                    vec_bytes=vec_bytes,
+                    supersedes_id=supersedes_id,
+                )
+            except Exception:
+                if target_existed:
+                    _atomic_write_text(target, orig_target_text)
+                else:
+                    target.unlink(missing_ok=True)
+                raise
+
+            if not ok:
+                if target_existed:
+                    _atomic_write_text(target, orig_target_text)
+                else:
+                    target.unlink(missing_ok=True)
+                if supersedes_id:
+                    raise RuntimeError(f"Indexing failed for {doc_id}; preserved {supersedes_id}")
+                return {
+                    "id": doc_id,
+                    "path": rel_path,
+                    "indexed": False,
+                    "scope": scope,
+                    "trust_tier": trust_tier,
+                    "last_verified": now_iso,
+                    "similar_existing": [],
+                }
+
+            if supersedes_id:
+                self._append_tombstone_entries(
+                    [
+                        {
+                            "id": supersedes_id,
+                            "kind": "superseded",
+                            "content_hash": None,
+                            "superseded_by": doc_id,
+                            "revoked_at": now_iso,
+                            "reason": f"Superseded by {doc_id}",
+                        }
+                    ]
+                )
+                if old_md_path is not None and old_md_path != target and old_md_path.exists() and "archives/" not in (old_rel_path or ""):
+                    old_raw = old_md_path.read_text(encoding="utf-8", errors="replace")
+                    old_updated, removed = self._strip_markdown_block(old_raw, supersedes_id)
+                    if removed:
+                        _atomic_write_text(old_md_path, old_updated)
 
         similar_existing: list[dict[str, Any]] = []
         if evergreen and not supersedes_id:
-            sim_hits = self.search(
-                query=f"{clean_title} {clean_content[:200]}",
+            dup_query = f"{clean_title} {clean_content[:200]}"
+            diag: dict[str, Any] = {}
+            sim_hits = self._run_hybrid_query(
+                query=dup_query,
                 limit=4,
                 scope=scope,
-                mode="facts",
-                include_session_fallback=False,
-                _log_telemetry=False,
+                allowed_sources=_CURATED_SOURCES,
+                include_expired=False,
+                _diag=diag,
             )
-            similar_existing = [
-                {"id": h["id"], "title": h["title"], "score": h["score"]}
-                for h in sim_hits
-                if h["id"] != doc_id and h.get("evergreen") and float(h.get("score", 0.0)) >= 0.16
-            ][:3]
+            vec_active = bool(diag.get("vec_active"))
+            threshold = 0.16 if vec_active else 0.095
+            q_terms = [t.lower() for t in _filtered_query_terms(dup_query)]
+            min_overlap = 2 if len(q_terms) >= 3 else 1
+            for h in sim_hits:
+                if h["id"] == doc_id or not h.get("evergreen"):
+                    continue
+                if float(h.get("score", 0.0)) < threshold:
+                    continue
+                if not vec_active:
+                    cand_tokens = {
+                        t.lower()
+                        for t in _FTS_TOKEN_RE.findall(f"{h.get('title', '')} {h.get('snippet', '')}")
+                    }
+                    overlap = sum(1 for qt in q_terms if qt in cand_tokens)
+                    if overlap < min_overlap:
+                        continue
+                similar_existing.append({"id": h["id"], "title": h["title"], "score": h["score"]})
+                if len(similar_existing) >= 3:
+                    break
 
         out: dict[str, Any] = {
             "id": doc_id,
@@ -1206,33 +1612,21 @@ class MemoryStore:
             # Persist durable tombstone intent FIRST before mutating Markdown or derived SQLite rows
             tomb = {
                 "id": doc_id,
+                "kind": "revoked",
                 "content_hash": chash,
                 "revoked_at": _utc_now_iso(),
                 "reason": scrub_text(reason or "user_revoked"),
             }
-            self.tombstones_path.parent.mkdir(parents=True, exist_ok=True)
-            with self.tombstones_path.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(tomb) + "\n")
-                f.flush()
-                os.fsync(f.fileno())
+            self._append_tombstone_entries([tomb])
 
             # Atomically strip block in canonical Markdown if local file exists
             if path_rel:
                 md_path = self.root_dir / path_rel
                 if md_path.exists() and "archives/" not in path_rel:
                     raw = md_path.read_text(encoding="utf-8")
-                    matches = list(_AB_META_RE.finditer(raw))
-                    for idx, m in enumerate(matches):
-                        try:
-                            meta = json.loads(m.group(1))
-                        except Exception:
-                            continue
-                        if meta.get("id") == doc_id:
-                            start = m.start()
-                            end = matches[idx + 1].start() if idx + 1 < len(matches) else len(raw)
-                            updated = raw[:start] + raw[end:]
-                            _atomic_write_text(md_path, updated)
-                            break
+                    updated, removed = self._strip_markdown_block(raw, doc_id)
+                    if removed:
+                        _atomic_write_text(md_path, updated)
 
             with self._db_lock:
                 conn = self._connect()
@@ -1463,6 +1857,7 @@ class MemoryStore:
         scope: str | None,
         allowed_sources: tuple[str, ...] | None,
         include_expired: bool,
+        _diag: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         fts_q_and = _safe_fts_query(query, use_or=False)
         fts_q_or = _safe_fts_query(query, use_or=True)
@@ -1626,8 +2021,14 @@ class MemoryStore:
             finally:
                 conn.close()
 
+        if _diag is not None:
+            _diag["vec_active"] = bool(q_vec_bytes is not None and self._vec_enabled and len(vec_ranks) > 0)
+
+        retired_ids = load_retired_ids(self.vault_dir) if self.is_codex_ro else set()
         scored: list[dict[str, Any]] = []
         for doc in docs:
+            if retired_ids and doc["id"] in retired_ids:
+                continue
             if not include_expired and _is_expired(doc["valid_to"]):
                 continue
             body = doc["body"] or ""
@@ -1773,7 +2174,7 @@ class MemoryStore:
         allow_private = (resolved_scope == "private_ops") and (audience != "codex") and (not self.is_codex_ro)
 
         # Pull standing constraints via shared eligibility (tombstones + expiration + scope)
-        tomb_ids, _, _ = self.load_tombstones()
+        tomb_ids = load_retired_ids(self.vault_dir)
         constraints: list[str] = []
         user_md = self.vault_dir / "USER.md"
         if user_md.exists():
@@ -1850,7 +2251,7 @@ class MemoryStore:
             finally:
                 conn.close()
         if row:
-            if self.is_codex_ro and row["scope"] == "private_ops":
+            if self.is_codex_ro and (row["scope"] == "private_ops" or row["id"] in load_retired_ids(self.vault_dir)):
                 return None
             out = dict(row)
             full_body = out.get("body") or ""

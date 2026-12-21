@@ -167,9 +167,9 @@ def _seed_benchmark_corpus(root: Path, cache: Path) -> dict[str, str]:
     return ids
 
 
-def run_benchmark() -> dict[str, Any]:
+def run_benchmark(no_vectors: bool = False) -> dict[str, Any]:
     real_hf = Path.home() / ".cache" / "antigravity-memory" / "hf_cache"
-    if "HF_HOME" not in os.environ and real_hf.exists() and any(real_hf.iterdir()):
+    if not no_vectors and "HF_HOME" not in os.environ and real_hf.exists() and any(real_hf.iterdir()):
         os.environ["HF_HOME"] = str(real_hf)
         os.environ["HF_HUB_OFFLINE"] = "1"
 
@@ -179,6 +179,12 @@ def run_benchmark() -> dict[str, Any]:
         ids = _seed_benchmark_corpus(root, cache)
         store = MemoryStore(root_dir=root, cache_dir=cache)
         ro_store = MemoryStore(root_dir=root, cache_dir=cache, access_mode="codex-ro")
+        if no_vectors:
+            store._vec_enabled = False
+            ro_store._vec_enabled = False
+        sqlite_vec_loaded = bool(store._vec_enabled)
+        embeddings_active = bool(sqlite_vec_loaded and store._embed_texts(["embedding probe"]) is not None)
+        retrieval_mode = "hybrid" if embeddings_active else "fts_only"
 
         positive_cases: list[tuple[str, str | None, str, str]] = [
             ("bare metal Linux build-node-01 GPU profiling", None, ids["linux_node"], "exact_tech_agent_local"),
@@ -218,7 +224,7 @@ def run_benchmark() -> dict[str, Any]:
         stale_hits = 0
 
         # 1. Nonexistent project
-        h_none = store.search("Burnonomics quantum consensus parameters", limit=5, mode="facts", include_session_fallback=False)
+        h_none = store.search("Zorblaxium quantum consensus parameters", limit=5, mode="facts", include_session_fallback=False)
         ok_none = len(h_none) == 0
         if not ok_none:
             neg_fp += len(h_none)
@@ -273,6 +279,9 @@ def run_benchmark() -> dict[str, Any]:
         )
         return {
             "overall": "PASS" if passed else "FAIL",
+            "retrieval_mode": retrieval_mode,
+            "sqlite_vec_loaded": sqlite_vec_loaded,
+            "embeddings_active": embeddings_active,
             "positive_cases": n_pos,
             "recall_at_1": recall_1,
             "recall_at_5": recall_5,
@@ -288,14 +297,16 @@ def run_benchmark() -> dict[str, Any]:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run deterministic retrieval quality benchmark.")
     parser.add_argument("--json", action="store_true", help="Output JSON scorecard.")
+    parser.add_argument("--no-vectors", action="store_true", help="Disable vector search to evaluate FTS-only mode.")
     args = parser.parse_args()
 
-    res = run_benchmark()
+    res = run_benchmark(no_vectors=args.no_vectors)
     if args.json:
         print(json.dumps(res, indent=2))
     else:
         print(
-            f"[{res['overall']}] Recall@1={res['recall_at_1']:.2%} "
+            f"[{res['overall']}] Mode={res['retrieval_mode']} VecLoaded={res['sqlite_vec_loaded']} "
+            f"Recall@1={res['recall_at_1']:.2%} "
             f"Recall@5={res['recall_at_5']:.2%} MRR={res['mrr']:.4f} "
             f"NegFP={res['negative_curated_fp']} StaleRate={res['stale_recall_rate']:.2%} "
             f"RoLeaks={res['ro_privacy_leaks']}"

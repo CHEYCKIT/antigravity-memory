@@ -155,24 +155,36 @@ def lint_skill(
     }
 
 
-def _resolve_lineage_key(evidence: str, lineage_id: str | None = None) -> str:
-    """Derive a stable independence key so differently worded claims from the same session count once."""
-    if lineage_id and str(lineage_id).strip():
-        return f"id:{scrub_text(str(lineage_id)).strip().lower()}"
-    text = evidence or ""
+def _parse_structured_lineage(text: str) -> str | None:
+    """Extract a canonical lineage key from an evidence string or explicit lineage_id."""
+    if not text:
+        return None
     m = re.search(r"\bagy:([0-9a-f][0-9a-f-]{5,})", text, re.IGNORECASE)
     if m:
         return f"agy:{m.group(1).lower()}"
-    m = re.search(r"\b(?:session|conv|conversation)\s+([A-Za-z0-9][A-Za-z0-9_-]{0,48})\b", text, re.IGNORECASE)
+    m = re.search(r"\b(?:session|conv|conversation)[\s:]+([A-Za-z0-9][A-Za-z0-9_-]{0,48})\b", text, re.IGNORECASE)
     if m:
         return f"session:{m.group(1).lower()}"
-    m = re.search(r"\bcommit\s+([0-9a-f]{7,40})\b", text, re.IGNORECASE)
+    m = re.search(r"\bcommit[\s:]+([0-9a-f]{7,40})\b", text, re.IGNORECASE)
     if m:
         return f"commit:{m.group(1).lower()}"
-    m = re.search(r"\b(PR|issue)\s*#(\d+)\b", text, re.IGNORECASE)
+    m = re.search(r"\b(PR|issue)[\s:#]+(\d+)\b", text, re.IGNORECASE)
     if m:
         return f"{m.group(1).lower()}:{m.group(2)}"
-    return "unattributed"
+    return None
+
+
+def _resolve_lineage_key(evidence: str, lineage_id: str | None = None) -> str:
+    """Derive a stable independence key so differently worded or differently formatted references count once."""
+    if lineage_id and str(lineage_id).strip():
+        clean_id = scrub_text(str(lineage_id)).strip()
+        if clean_id.lower().startswith("id:"):
+            clean_id = clean_id[3:].strip()
+        parsed = _parse_structured_lineage(clean_id)
+        if parsed:
+            return parsed
+        return f"session:{clean_id.lower()}" if clean_id else "unattributed"
+    return _parse_structured_lineage(evidence or "") or "unattributed"
 
 
 def propose_skill(

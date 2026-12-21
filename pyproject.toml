@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "antigravity-memory"
-version = "1.0.0"
+version = "1.2.1"
 description = "Local-first hybrid Markdown + SQLite FTS5 + sqlite-vec memory, bounded transcript indexing, privacy scopes, and linted autonomous skill graduation for Google Antigravity."
 readme = "README.md"
 license = {text = "MIT"}

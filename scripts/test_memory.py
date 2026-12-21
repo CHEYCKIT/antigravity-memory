@@ -540,18 +540,18 @@ def test_v12_eligibility_separation_supersedes_entity_cue_and_skill_lineage() ->
             proc.wait(timeout=5)
 
         # 4. PreInvocation scoped entity recall (eligible matches trigger; private_ops NEVER leaks)
-        store.add_memory("Burnonomics Token Architecture", "Burnonomics design rules.", scope="global", evergreen=True)
+        store.add_memory("QuasarGrid Token Architecture", "QuasarGrid design rules.", scope="global", evergreen=True)
         store.add_memory("ShadowVault Secret Ops", "Internal secret vault.", scope="private_ops", evergreen=True)
         pre_py = ROOT / "plugins" / "antigravity-memory" / "hooks" / "pre_invocation.py"
         r_ent = subprocess.run(
             [sys.executable, str(pre_py)],
-            input=json.dumps({"invocationNum": 0, "lastUserInput": "Let's work on Burnonomics today", "cwd": "/tmp/foo"}),
+            input=json.dumps({"invocationNum": 0, "lastUserInput": "Let's work on QuasarGrid today", "cwd": "/tmp/foo"}),
             text=True,
             capture_output=True,
             env=env,
             check=True,
         )
-        assert "Burnonomics" in r_ent.stdout, f"Entity cue did not fire: {r_ent.stdout}"
+        assert "QuasarGrid" in r_ent.stdout, f"Entity cue did not fire: {r_ent.stdout}"
         r_priv = subprocess.run(
             [sys.executable, str(pre_py)],
             input=json.dumps({"invocationNum": 0, "lastUserInput": "Check ShadowVault status", "cwd": "/tmp/foo"}),
@@ -579,6 +579,259 @@ def test_v12_eligibility_separation_supersedes_entity_cue_and_skill_lineage() ->
 
 
 
+
+def test_v121_atomic_supersession_recovery_and_degraded_duplicates() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root, cache = _make_isolated_root(Path(td))
+        store = MemoryStore(root_dir=root, cache_dir=cache)
+
+        # 1. 50% -> 80% -> identical original 50% round-trip + full rebuild
+        m50_a = store.add_memory(
+            "Laptop Compute Limit",
+            "Limit laptop compute usage to 50 percent total.",
+            scope="global",
+            trust_tier="user_verified",
+            evergreen=True,
+        )
+        m80 = store.add_memory(
+            "Laptop Compute Limit",
+            "Limit laptop compute usage to 80 percent total.",
+            scope="global",
+            trust_tier="user_verified",
+            evergreen=True,
+            supersedes=m50_a["id"],
+        )
+        m50_b = store.add_memory(
+            "Laptop Compute Limit",
+            "Limit laptop compute usage to 50 percent total.",
+            scope="global",
+            trust_tier="user_verified",
+            evergreen=True,
+            supersedes=m80["id"],
+        )
+        assert m50_b["indexed"] is True
+        assert store.get_document(m50_b["id"]) is not None
+        assert store.get_document(m80["id"]) is None
+        assert store.get_document(m50_a["id"]) is None
+        store.sync_vault(full_rebuild=True)
+        assert store.get_document(m50_b["id"]) is not None
+        assert store.get_document(m80["id"]) is None
+        assert store.get_document(m50_a["id"]) is None
+        _, tomb_hashes, tomb_rows = store.load_tombstones()
+        sup_rows = [r for r in tomb_rows if r.get("id") in (m50_a["id"], m80["id"])]
+        assert len(sup_rows) == 2
+        assert all(r.get("kind") == "superseded" and r.get("content_hash") is None for r in sup_rows)
+        assert len(tomb_hashes) == 0
+
+        # Permanent revoke_memory blocks re-adding identical content AND fails closed on supersession
+        rev_doc = store.add_memory(
+            "Forbidden Credential Note",
+            "Never persist revoked credential XYZ_FORBIDDEN_991.",
+            scope="global",
+            trust_tier="agent_local",
+            evergreen=True,
+        )
+        store.revoke_memory(rev_doc["id"], reason="sensitive_data")
+        re_add = store.add_memory(
+            "Forbidden Credential Note",
+            "Never persist revoked credential XYZ_FORBIDDEN_991.",
+            scope="global",
+            trust_tier="agent_local",
+            evergreen=True,
+        )
+        assert re_add["indexed"] is False
+        try:
+            store.add_memory(
+                "Forbidden Credential Note",
+                "Never persist revoked credential XYZ_FORBIDDEN_991.",
+                scope="global",
+                trust_tier="agent_local",
+                evergreen=True,
+                supersedes=m50_b["id"],
+            )
+            raise AssertionError("Expected revoked-content supersession to fail closed")
+        except ValueError:
+            pass
+        assert store.get_document(m50_b["id"]) is not None
+
+        # 2. Failed replacement preserves active memory
+        orig_tx = store._index_memory_tx
+
+        def _boom(**kwargs):
+            raise RuntimeError("simulated index failure")
+
+        store._index_memory_tx = _boom  # type: ignore[method-assign]
+        try:
+            store.add_memory(
+                "Laptop Compute Limit",
+                "Limit laptop compute usage to 65 percent total.",
+                scope="global",
+                trust_tier="user_verified",
+                evergreen=True,
+                supersedes=m50_b["id"],
+            )
+            raise AssertionError("Expected simulated index failure to raise")
+        except RuntimeError:
+            pass
+        finally:
+            store._index_memory_tx = orig_tx  # type: ignore[method-assign]
+        assert store.get_document(m50_b["id"]) is not None
+        assert "65 percent" not in (root / "vault" / "MEMORY.md").read_text(encoding="utf-8")
+        store.sync_vault(full_rebuild=True)
+        assert store.get_document(m50_b["id"]) is not None
+
+        def _ret_false(**kwargs):
+            return False
+
+        store._index_memory_tx = _ret_false  # type: ignore[method-assign]
+        try:
+            store.add_memory(
+                "Laptop Compute Limit",
+                "Limit laptop compute usage to 70 percent total.",
+                scope="global",
+                trust_tier="user_verified",
+                evergreen=True,
+                supersedes=m50_b["id"],
+            )
+            raise AssertionError("Expected False indexing return to raise")
+        except RuntimeError:
+            pass
+        finally:
+            store._index_memory_tx = orig_tx  # type: ignore[method-assign]
+        assert store.get_document(m50_b["id"]) is not None
+        assert "70 percent" not in (root / "vault" / "MEMORY.md").read_text(encoding="utf-8")
+
+        # 3. Chained supersession (A -> B -> C) interrupted at each stage + restart + full rebuild
+        r2, c2 = _make_isolated_root(Path(td) / "chain1")
+        s2 = MemoryStore(root_dir=r2, cache_dir=c2)
+        a_res = s2.add_memory(
+            "Thermal Cap Policy",
+            "Thermal cap stage A set to 50 percent.",
+            scope="global",
+            trust_tier="user_verified",
+            evergreen=True,
+        )
+        b_meta = {"id": "mem:2026-12-20:chainb01", "title": "Thermal Cap Policy", "source": "agent_brain", "trust_tier": "user_verified", "scope": "global", "valid_from": "2026-12-20T12:01:00+00:00", "last_verified": "2026-12-20T12:01:00+00:00", "valid_to": None, "evergreen": True, "supersedes": a_res["id"]}
+        b_block = f"\n<!-- ab:meta {json.dumps(b_meta, separators=(',', ':'))} -->\n## Thermal Cap Policy\n\nThermal cap stage B set to 80 percent.\n"
+        (r2 / "vault" / "MEMORY.md").write_text((r2 / "vault" / "MEMORY.md").read_text(encoding="utf-8") + b_block, encoding="utf-8")
+        s2_restart = MemoryStore(root_dir=r2, cache_dir=c2)
+        hits_b = s2_restart.search("Thermal Cap Policy", limit=5, mode="facts", include_session_fallback=False)
+        assert [h["id"] for h in hits_b] == ["mem:2026-12-20:chainb01"]
+        assert a_res["id"] in s2_restart.load_tombstones()[0]
+        md2_ids = {e["id"] for e in s2_restart.parse_markdown_file(r2 / "vault" / "MEMORY.md")}
+        assert a_res["id"] not in md2_ids and "mem:2026-12-20:chainb01" in md2_ids
+        s2_restart.sync_vault(full_rebuild=True)
+        assert [h["id"] for h in s2_restart.search("Thermal Cap Policy", limit=5, mode="facts", include_session_fallback=False)] == ["mem:2026-12-20:chainb01"]
+
+        r3, c3 = _make_isolated_root(Path(td) / "chain2")
+        s3 = MemoryStore(root_dir=r3, cache_dir=c3)
+        a3 = s3.add_memory(
+            "Quota Cap Rule",
+            "Quota cap stage A 50 percent.",
+            scope="global",
+            trust_tier="user_verified",
+            evergreen=True,
+        )
+        m3_path = r3 / "vault" / "MEMORY.md"
+        b3_meta = {"id": "mem:2026-12-20:chain3b1", "title": "Quota Cap Rule", "source": "agent_brain", "trust_tier": "user_verified", "scope": "global", "valid_from": "2026-12-20T12:01:00+00:00", "last_verified": "2026-12-20T12:01:00+00:00", "valid_to": None, "evergreen": True, "supersedes": a3["id"]}
+        c3_meta = {"id": "mem:2026-12-20:chain3c1", "title": "Quota Cap Rule", "source": "agent_brain", "trust_tier": "user_verified", "scope": "global", "valid_from": "2026-12-20T12:02:00+00:00", "last_verified": "2026-12-20T12:02:00+00:00", "valid_to": None, "evergreen": True, "supersedes": "mem:2026-12-20:chain3b1"}
+        chain_blocks = (
+            f"\n<!-- ab:meta {json.dumps(b3_meta, separators=(',', ':'))} -->\n## Quota Cap Rule\n\nQuota cap stage B 80 percent.\n"
+            f"\n<!-- ab:meta {json.dumps(c3_meta, separators=(',', ':'))} -->\n## Quota Cap Rule\n\nQuota cap stage C 65 percent.\n"
+        )
+        m3_path.write_text(m3_path.read_text(encoding="utf-8") + chain_blocks, encoding="utf-8")
+        s3_restart = MemoryStore(root_dir=r3, cache_dir=c3)
+        t3_ids, t3_hashes, t3_rows = s3_restart.load_tombstones()
+        assert a3["id"] in t3_ids and "mem:2026-12-20:chain3b1" in t3_ids
+        assert len(t3_hashes) == 0 and all(r.get("kind") == "superseded" and r.get("content_hash") is None for r in t3_rows)
+        assert [h["id"] for h in s3_restart.search("Quota Cap Rule", limit=5, mode="facts", include_session_fallback=False)] == ["mem:2026-12-20:chain3c1"]
+        md3_ids = {e["id"] for e in s3_restart.parse_markdown_file(m3_path)}
+        assert a3["id"] not in md3_ids and "mem:2026-12-20:chain3b1" not in md3_ids and "mem:2026-12-20:chain3c1" in md3_ids
+        s3_restart.sync_vault(full_rebuild=True)
+        assert [h["id"] for h in s3_restart.search("Quota Cap Rule", limit=5, mode="facts", include_session_fallback=False)] == ["mem:2026-12-20:chain3c1"]
+
+        # 4. Cross-file crash recovery (episodic -> evergreen)
+        r4, c4 = _make_isolated_root(Path(td) / "cross")
+        s4 = MemoryStore(root_dir=r4, cache_dir=c4)
+        ep = s4.add_memory(
+            "Gateway Timeout Setting",
+            "Episodic timeout set to 15 seconds.",
+            scope="global",
+            trust_tier="agent_local",
+            evergreen=False,
+        )
+        eg_meta = {"id": "mem:2026-12-20:crosseg1", "title": "Gateway Timeout Setting", "source": "agent_brain", "trust_tier": "user_verified", "scope": "global", "valid_from": "2026-12-20T12:05:00+00:00", "last_verified": "2026-12-20T12:05:00+00:00", "valid_to": None, "evergreen": True, "supersedes": ep["id"]}
+        (r4 / "vault" / "MEMORY.md").write_text(
+            f"# Evergreen Memory\n\n<!-- ab:meta {json.dumps(eg_meta, separators=(',', ':'))} -->\n## Gateway Timeout Setting\n\nEvergreen timeout set to 45 seconds.\n",
+            encoding="utf-8",
+        )
+        s4_restart = MemoryStore(root_dir=r4, cache_dir=c4)
+        assert [h["id"] for h in s4_restart.search("Gateway Timeout Setting", limit=5, mode="facts", include_session_fallback=False)] == ["mem:2026-12-20:crosseg1"]
+        assert ep["id"] in s4_restart.load_tombstones()[0]
+        ep_ids = {e["id"] for e in s4_restart.parse_markdown_file(r4 / ep["path"])}
+        assert ep["id"] not in ep_ids
+        s4_restart.sync_vault(full_rebuild=True)
+        assert [h["id"] for h in s4_restart.search("Gateway Timeout Setting", limit=5, mode="facts", include_session_fallback=False)] == ["mem:2026-12-20:crosseg1"]
+
+        # 5. Duplicate detection works with vectors enabled, disabled, AND embedder returning None
+        r5, c5 = _make_isolated_root(Path(td) / "dup")
+        s5 = MemoryStore(root_dir=r5, cache_dir=c5)
+        base_d = s5.add_memory(
+            "Orbital Compute Ceiling Rule",
+            "Limit Orbital compute allocation to 50 percent on laptop hosts.",
+            scope="global",
+            trust_tier="user_verified",
+            evergreen=True,
+        )
+        dup_default = s5.add_memory(
+            "Orbital Compute Ceiling Variant",
+            "Limit Orbital compute allocation to 80 percent total on laptop hosts.",
+            scope="global",
+            trust_tier="user_verified",
+            evergreen=True,
+        )
+        assert any(s["id"] == base_d["id"] for s in dup_default["similar_existing"])
+
+        s5._vec_enabled = False
+        dup_no_vec = s5.add_memory(
+            "Orbital Compute Ceiling FTS Only",
+            "Limit Orbital compute allocation to 75 percent total on laptop hosts.",
+            scope="global",
+            trust_tier="user_verified",
+            evergreen=True,
+        )
+        assert any(s["id"] == base_d["id"] for s in dup_no_vec["similar_existing"])
+
+        s5._vec_enabled = True
+        orig_embed = s5._embed_texts
+        s5._embed_texts = lambda texts: None  # type: ignore[method-assign]
+        try:
+            dup_embed_none = s5.add_memory(
+                "Orbital Compute Ceiling Degraded",
+                "Limit Orbital compute allocation to 60 percent total on laptop hosts.",
+                scope="global",
+                trust_tier="user_verified",
+                evergreen=True,
+            )
+        finally:
+            s5._embed_texts = orig_embed  # type: ignore[method-assign]
+        assert any(s["id"] == base_d["id"] for s in dup_embed_none["similar_existing"])
+
+        # 6. Skill lineage normalization across auto-extracted and explicit formats
+        sk_norm = (
+            "---\nname: lineage-norm\n"
+            "description: Use when validating canonical skill evidence lineage normalization.\n---\n"
+            "# Lineage Norm\n\n1. Run check.\n"
+        )
+        n1 = propose_skill(root_dir=r5, action="create", name="lineage-norm", evidence="Verified in session abc123", verification="ok", negative_trigger="none", content=sk_norm)
+        n2 = propose_skill(root_dir=r5, action="create", name="lineage-norm", evidence="Reworded note", verification="ok", negative_trigger="none", content=sk_norm, lineage_id="abc123")
+        n3 = propose_skill(root_dir=r5, action="create", name="lineage-norm", evidence="Third note", verification="ok", negative_trigger="none", content=sk_norm, lineage_id="session:abc123")
+        n4 = propose_skill(root_dir=r5, action="create", name="lineage-norm", evidence="Fourth note", verification="ok", negative_trigger="none", content=sk_norm, lineage_id="id:abc123")
+        assert n1["evidence_count"] == n2["evidence_count"] == n3["evidence_count"] == n4["evidence_count"] == 1
+        n5 = propose_skill(root_dir=r5, action="create", name="lineage-norm", evidence="Independent run", verification="ok", negative_trigger="none", content=sk_norm, lineage_id="def456")
+        assert n5["evidence_count"] == 2
+
+
 def main() -> None:
     tests = [
         test_privacy_manifest_classifier_precision_and_egress,
@@ -587,6 +840,7 @@ def main() -> None:
         test_skill_state_machine_isolated_git_and_hooks,
         test_ranking_stopwords_sticky_scope_tool_extraction_and_telemetry,
         test_v12_eligibility_separation_supersedes_entity_cue_and_skill_lineage,
+        test_v121_atomic_supersession_recovery_and_degraded_duplicates,
     ]
     for fn in tests:
         fn()
